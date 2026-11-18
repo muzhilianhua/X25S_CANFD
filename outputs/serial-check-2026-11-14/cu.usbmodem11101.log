@@ -1,0 +1,317 @@
+852:0x3fceb2f0 ESP-ROM:esp32s3-20210327
+Build:Mar 27 2021
+rst:0x15 (USB_UART_CHIP_RESET),boot:0xb (SPI_FAST_FLASH_BOOT)
+Saved PC:0x4200c4cc
+SPIWP:0xee
+Octal Flash Mode Enabled
+For OPI Flash, Use Default Flash Boot Mode
+mode:SLOW_RD, clock div:1
+load:0x3fce3808,len:0x44c
+load:0x403c9700,len:0xbd8
+load:0x403cc700,len:0x2a80
+entry 0x403c98d0
+
+assert failed: do_core_init startup.c:328 (flash_ret == ESP_OK)
+
+
+Backtrace: 0x403778ca:0x3fceb180 0x4037ad2d:0x3fceb1a0 0x40380689:0x3fceb1c0 0x4200c852:0x3fceb2f0 0x4037723b:0x3fceb320 0x403cd83b:0x3fceb350 0x403cdafa:0x3fceb380 0x403c9925:0x3fceb4b0 0x40045c01:0x3fceb570 |<-CORRUPTED
+
+
+
+
+ELF file SHA256: e5a9cc77f71b1996
+
+E (135) esp_core_dump_flash: Core dump flash config is corrupted! CRC=0x7bd5c66f instead of 0x0
+Rebooting...
+ESP-ROM:esp32s3-20210327
+Build:Mar 27 2021
+rst:0xc (RTC_SW_CPU_RST),boot:0xb (SPI_FAST_FLASH_BOOT)
+Saved PC:0x403774d8
+SPIWP:0xee
+Octal Flash Mode Enabled
+For OPI Flash, Use Default Flash Boot Mode
+mode:SLOW_RD, clock div:1
+load:0x3fce3808,len:0x44c
+load:0x403c9700,len:0xbd8
+load:0x403cc700,len:0x2a80
+entry 0x403c98d0
+
+assert failed: do_core_init startup.c:328 (flash_ret == ESP_OK)
+
+
+Backtrace: 0x403778ca:0x3fceb180 0x4037ad2d:0x3fceb1a0 0x40380689:0x3fceb1c0 0x4200c852:0x3fceb2f0 0x4037723b:0x3fceb320 0x403cd83b:0x3fceb350 0x403cdafa:0x3fceb380 0x403c9925:0x3fceb4b0 0x40045c01:0x3fceb570 |<-CORRUPTED
+
+
+
+
+ELF file SHA256: e5a9cc77f71b1996
+
+E (134) esp_core_dump_flash: Core dump flash config is corrupted! CRC=0x7bd5c66f instead of 0x0
+Rebooting...
+ESP-ROM:esp32s3-20210327
+Build:Mar 27 2021
+rst:0xc (RTC_SW_CPU_RST),boot:0xb (SPI_FAST_FLASH_BOOT)
+Saved PC:0x403774d8
+SPIWP:0xee
+Octal Flash Mode Enabled
+For OPI Flash, Use Default Flash Boot Mode
+mode:SLOW_RD, clock div:1
+load:0x3fce3808,len:0x44c
+load:0x403c9700,len:0xbd8
+load:0x403cc700,len:0x2a80
+entry 0x403c98d0
+
+assert failed: do_core_init startup.c:328 (flash_ret == ESP_OK)
+
+
+Backtrace: 0x403778ca:0x3fceb180 0x4037ad2d:0x3fceb1a0 0x40380689:0x3fceb1c0 0x4200c852:0x3fceb2f0 0x4037723b:0x3fceb320 0x403cd83b:0x3fceb350 0x403cdafa:0x3fceb380 0x403c9925:0x3fceb4b0 0x40045c01:0x3fceb570 |<-CORRUPTED
+
+
+
+
+ELF file SHA256: e5a9cc77f71b1996
+
+E (134) esp_core_dump_flash: Core dump flash config is corrupted! CRC=0x7bd5c66f instead of 0x0
+Rebooting...
+ESP-ROM:esp32s3-20210327
+Build:Mar 27 2021
+rst:0xc (RTC_SW_CPU_RST),boot:0xb (SPI_FAST_FLASH_BOOT)
+Saved PC:0x403774d8
+SPIWP:0xee
+Octal Flash Mode Enabled
+For OPI Flash, Use Default Flash Boot Mode
+mode:SLOW_RD, clock div:1
+load:0x3fce3808,len:0x44c
+load:0x403c9700,len:0xbd8
+load:0x403cc700,len:0x2a80
+entry 0x403c98d0
+
+assert failed: do_core_init startup.c:328 (flash_ret == ESP_OK)
+
+
+Backtrace: 0x403778ca:0x3fceb180 0x4037ad2d:0x3fceb1a0 0x40380689:0x3fceb1c0 0x4200c852:0x3fceb2f0 0x4037723b:0x3fceb320 0x403cd83b:0x3fceb350 0x403cdafa:0x3fceb380 0x403c9925:0x3fceb4b0 0x40045c01:0x3fceb570 |<-CORRUPTED
+
+
+
+
+ELF file SHA256: e5a9cc77f71b1996
+
+E (134) esp_core_dump_flash: Core dump flash config is corrupted! CRC=0x7bd5c66f instead of 0x0
+Rebooting...
+ESP-ROM:esp32s3-20210327
+Build:Mar 27 2021
+rst:0xc (RTC_SW_CPU_RST),boot:0xb (SPI_FAST_FLASH_BOOT)
+Saved PC:0x403774d8
+SPIWP:0xee
+Octal Flash Mode Enabled
+For OPI Flash, Use Default Flash Boot Mode
+mode:SLOW_RD, clock div:1
+load:0x3fce3808,len:0x44c
+load:0x403c9700,len:0xbd8
+load:0x403cc700,len:0x2a80
+entry 0x403c98d0
+
+assert failed: do_core_init startup.c:328 (flash_ret == ESP_OK)
+
+
+Backtrace: 0x403778ca:0x3fceb180 0x4037ad2d:0x3fceb1a0 0x40380689:0x3fceb1c0 0x4200c852:0x3fceb2f0 0x4037723b:0x3fceb320 0x403cd83b:0x3fceb350 0x403cdafa:0x3fceb380 0x403c9925:0x3fceb4b0 0x40045c01:0x3fceb570 |<-CORRUPTED
+
+
+
+
+ELF file SHA256: e5a9cc77f71b1996
+
+E (134) esp_core_dump_flash: Core dump flash config is corrupted! CRC=0x7bd5c66f instead of 0x0
+Rebooting...
+ESP-ROM:esp32s3-20210327
+Build:Mar 27 2021
+rst:0xc (RTC_SW_CPU_RST),boot:0xb (SPI_FAST_FLASH_BOOT)
+Saved PC:0x403774d8
+SPIWP:0xee
+Octal Flash Mode Enabled
+For OPI Flash, Use Default Flash Boot Mode
+mode:SLOW_RD, clock div:1
+load:0x3fce3808,len:0x44c
+load:0x403c9700,len:0xbd8
+load:0x403cc700,len:0x2a80
+entry 0x403c98d0
+
+assert failed: do_core_init startup.c:328 (flash_ret == ESP_OK)
+
+
+Backtrace: 0x403778ca:0x3fceb180 0x4037ad2d:0x3fceb1a0 0x40380689:0x3fceb1c0 0x4200c852:0x3fceb2f0 0x4037723b:0x3fceb320 0x403cd83b:0x3fceb350 0x403cdafa:0x3fceb380 0x403c9925:0x3fceb4b0 0x40045c01:0x3fceb570 |<-CORRUPTED
+
+
+
+
+ELF file SHA256: e5a9cc77f71b1996
+
+E (134) esp_core_dump_flash: Core dump flash config is corrupted! CRC=0x7bd5c66f instead of 0x0
+Rebooting...
+ESP-ROM:esp32s3-20210327
+Build:Mar 27 2021
+rst:0xc (RTC_SW_CPU_RST),boot:0xb (SPI_FAST_FLASH_BOOT)
+Saved PC:0x403774d8
+SPIWP:0xee
+Octal Flash Mode Enabled
+For OPI Flash, Use Default Flash Boot Mode
+mode:SLOW_RD, clock div:1
+load:0x3fce3808,len:0x44c
+load:0x403c9700,len:0xbd8
+load:0x403cc700,len:0x2a80
+entry 0x403c98d0
+
+assert failed: do_core_init startup.c:328 (flash_ret == ESP_OK)
+
+
+Backtrace: 0x403778ca:0x3fceb180 0x4037ad2d:0x3fceb1a0 0x40380689:0x3fceb1c0 0x4200c852:0x3fceb2f0 0x4037723b:0x3fceb320 0x403cd83b:0x3fceb350 0x403cdafa:0x3fceb380 0x403c9925:0x3fceb4b0 0x40045c01:0x3fceb570 |<-CORRUPTED
+
+
+
+
+ELF file SHA256: e5a9cc77f71b1996
+
+E (134) esp_core_dump_flash: Core dump flash config is corrupted! CRC=0x7bd5c66f instead of 0x0
+Rebooting...
+ESP-ROM:esp32s3-20210327
+Build:Mar 27 2021
+rst:0xc (RTC_SW_CPU_RST),boot:0xb (SPI_FAST_FLASH_BOOT)
+Saved PC:0x403774d8
+SPIWP:0xee
+Octal Flash Mode Enabled
+For OPI Flash, Use Default Flash Boot Mode
+mode:SLOW_RD, clock div:1
+load:0x3fce3808,len:0x44c
+load:0x403c9700,len:0xbd8
+load:0x403cc700,len:0x2a80
+entry 0x403c98d0
+
+assert failed: do_core_init startup.c:328 (flash_ret == ESP_OK)
+
+
+Backtrace: 0x403778ca:0x3fceb180 0x4037ad2d:0x3fceb1a0 0x40380689:0x3fceb1c0 0x4200c852:0x3fceb2f0 0x4037723b:0x3fceb320 0x403cd83b:0x3fceb350 0x403cdafa:0x3fceb380 0x403c9925:0x3fceb4b0 0x40045c01:0x3fceb570 |<-CORRUPTED
+
+
+
+
+ELF file SHA256: e5a9cc77f71b1996
+
+E (134) esp_core_dump_flash: Core dump flash config is corrupted! CRC=0x7bd5c66f instead of 0x0
+Rebooting...
+ESP-ROM:esp32s3-20210327
+Build:Mar 27 2021
+rst:0xc (RTC_SW_CPU_RST),boot:0xb (SPI_FAST_FLASH_BOOT)
+Saved PC:0x403774d8
+SPIWP:0xee
+Octal Flash Mode Enabled
+For OPI Flash, Use Default Flash Boot Mode
+mode:SLOW_RD, clock div:1
+load:0x3fce3808,len:0x44c
+load:0x403c9700,len:0xbd8
+load:0x403cc700,len:0x2a80
+entry 0x403c98d0
+
+assert failed: do_core_init startup.c:328 (flash_ret == ESP_OK)
+
+
+Backtrace: 0x403778ca:0x3fceb180 0x4037ad2d:0x3fceb1a0 0x40380689:0x3fceb1c0 0x4200c852:0x3fceb2f0 0x4037723b:0x3fceb320 0x403cd83b:0x3fceb350 0x403cdafa:0x3fceb380 0x403c9925:0x3fceb4b0 0x40045c01:0x3fceb570 |<-CORRUPTED
+
+
+
+
+ELF file SHA256: e5a9cc77f71b1996
+
+E (134) esp_core_dump_flash: Core dump flash config is corrupted! CRC=0x7bd5c66f instead of 0x0
+Rebooting...
+ESP-ROM:esp32s3-20210327
+Build:Mar 27 2021
+rst:0xc (RTC_SW_CPU_RST),boot:0xb (SPI_FAST_FLASH_BOOT)
+Saved PC:0x403774d8
+SPIWP:0xee
+Octal Flash Mode Enabled
+For OPI Flash, Use Default Flash Boot Mode
+mode:SLOW_RD, clock div:1
+load:0x3fce3808,len:0x44c
+load:0x403c9700,len:0xbd8
+load:0x403cc700,len:0x2a80
+entry 0x403c98d0
+
+assert failed: do_core_init startup.c:328 (flash_ret == ESP_OK)
+
+
+Backtrace: 0x403778ca:0x3fceb180 0x4037ad2d:0x3fceb1a0 0x40380689:0x3fceb1c0 0x4200c852:0x3fceb2f0 0x4037723b:0x3fceb320 0x403cd83b:0x3fceb350 0x403cdafa:0x3fceb380 0x403c9925:0x3fceb4b0 0x40045c01:0x3fceb570 |<-CORRUPTED
+
+
+
+
+ELF file SHA256: e5a9cc77f71b1996
+
+E (134) esp_core_dump_flash: Core dump flash config is corrupted! CRC=0x7bd5c66f instead of 0x0
+Rebooting...
+ESP-ROM:esp32s3-20210327
+Build:Mar 27 2021
+rst:0xc (RTC_SW_CPU_RST),boot:0xb (SPI_FAST_FLASH_BOOT)
+Saved PC:0x403774d8
+SPIWP:0xee
+Octal Flash Mode Enabled
+For OPI Flash, Use Default Flash Boot Mode
+mode:SLOW_RD, clock div:1
+load:0x3fce3808,len:0x44c
+load:0x403c9700,len:0xbd8
+load:0x403cc700,len:0x2a80
+entry 0x403c98d0
+
+assert failed: do_core_init startup.c:328 (flash_ret == ESP_OK)
+
+
+Backtrace: 0x403778ca:0x3fceb180 0x4037ad2d:0x3fceb1a0 0x40380689:0x3fceb1c0 0x4200c852:0x3fceb2f0 0x4037723b:0x3fceb320 0x403cd83b:0x3fceb350 0x403cdafa:0x3fceb380 0x403c9925:0x3fceb4b0 0x40045c01:0x3fceb570 |<-CORRUPTED
+
+
+
+
+ELF file SHA256: e5a9cc77f71b1996
+
+E (134) esp_core_dump_flash: Core dump flash config is corrupted! CRC=0x7bd5c66f instead of 0x0
+Rebooting...
+ESP-ROM:esp32s3-20210327
+Build:Mar 27 2021
+rst:0xc (RTC_SW_CPU_RST),boot:0xb (SPI_FAST_FLASH_BOOT)
+Saved PC:0x403774d8
+SPIWP:0xee
+Octal Flash Mode Enabled
+For OPI Flash, Use Default Flash Boot Mode
+mode:SLOW_RD, clock div:1
+load:0x3fce3808,len:0x44c
+load:0x403c9700,len:0xbd8
+load:0x403cc700,len:0x2a80
+entry 0x403c98d0
+
+assert failed: do_core_init startup.c:328 (flash_ret == ESP_OK)
+
+
+Backtrace: 0x403778ca:0x3fceb180 0x4037ad2d:0x3fceb1a0 0x40380689:0x3fceb1c0 0x4200c852:0x3fceb2f0 0x4037723b:0x3fceb320 0x403cd83b:0x3fceb350 0x403cdafa:0x3fceb380 0x403c9925:0x3fceb4b0 0x40045c01:0x3fceb570 |<-CORRUPTED
+
+
+
+
+ELF file SHA256: e5a9cc77f71b1996
+
+E (134) esp_core_dump_flash: Core dump flash config is corrupted! CRC=0x7bd5c66f instead of 0x0
+Rebooting...
+ESP-ROM:esp32s3-20210327
+Build:Mar 27 2021
+rst:0xc (RTC_SW_CPU_RST),boot:0xb (SPI_FAST_FLASH_BOOT)
+Saved PC:0x403774d8
+SPIWP:0xee
+Octal Flash Mode Enabled
+For OPI Flash, Use Default Flash Boot Mode
+mode:SLOW_RD, clock div:1
+load:0x3fce3808,len:0x44c
+load:0x403c9700,len:0xbd8
+load:0x403cc700,len:0x2a80
+entry 0x403c98d0
+
+assert failed: do_core_init startup.c:328 (flash_ret == ESP_OK)
+
+
+Backtrace: 0x403778ca:0x3fceb180 0x4037ad2d:0x3fceb1a0 0x40380689:0x3fceb1c0 0x4200c852:0x3fceb2f0 0x4037723b:0x3fceb320 0x403cd83b:0x3fceb350 0x403cdafa:0x3fceb380 0x403c9925:0x3fceb4b0

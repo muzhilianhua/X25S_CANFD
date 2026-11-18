@@ -1,0 +1,283 @@
+#include <controller.h>
+#include <cassert>
+#include <cstdio>
+#include <limits>
+#include <vector>
+#include <algorithm>
+#include <string>
+
+using namespace vaxor;
+struct FakeTransport : Transport {
+  std::vector<Frame> frames;
+  bool accept = true;
+  bool send(const Frame &f) override { frames.push_back(f); return accept; }
+};
+Frame feedback(bool status, Mode mode = Mode::Mit, uint8_t state = 3,
+               int32_t pos = 0, double rpm = 0, uint32_t fault = 0, uint8_t node = 1) {
+  Frame f; f.id = status ? statusId(node) : replyId(node); f.len = status ? 20 : 12;
+  put16(f.data, commandId(node)); put32(f.data + 2, uint32_t(int64_t(pos) + 0x80000000LL));
+  put16(f.data + 6, uint16_t(std::llround(rpm * 10) + 32768));
+  put16(f.data + 8, 32768);
+  if (status) {
+    put16(f.data + 10, 0x8078); put32(f.data + 12, fault);
+    f.data[16] = state; f.data[18] = uint8_t(mode); f.data[19] = 2;
+  }
+  return f;
+}
+void advanceToArmed(Controller &c, FakeTransport &tx, Mode mode, uint32_t t = 0) {
+  c.receive(feedback(true, mode), t);
+  if (mode != Mode::Mit) {
+    assert(c.mode(mode, t));
+    c.receive(feedback(true, mode), t + 1); c.tick(t + 1);
+    assert(c.stage() == Stage::Idle);
+  }
+  assert(c.arm(t + 2)); assert(c.stage() == Stage::WaitStop);
+  const auto before = tx.frames.size();
+  c.tick(t + 3); assert(c.stage() == Stage::WaitStop); // Old STOP status cannot enable.
+  assert(tx.frames.size() == before);
+  c.receive(feedback(true, mode), t + 4); c.tick(t + 4);
+  assert(c.stage() == Stage::WaitSeed);
+  assert(tx.frames.back().len == 12);
+  c.receive(feedback(false, mode), t + 5); c.tick(t + 5);
+  assert(c.stage() == Stage::WaitRun);
+  assert(tx.frames.back().len == 8 && tx.frames.back().data[0] == 1);
+  c.receive(feedback(true, mode, 4), t + 6); c.tick(t + 6);
+  assert(c.stage() == Stage::Armed);
+}
+void protocolTests() {
+  Frame f;
+  Target t; t.position = 65537; t.kp = .008; t.kd = 1;
+  const uint8_t manual[] = {1,0,1,0x80,0,0x80,0x20,3,0x64,0,0,0x80};
+  assert(encodeTarget(1, t, f) && f.id == 0x505 && f.len == 12);
+  assert(std::equal(f.data, f.data + 12, manual));
+  t.kp = t.kd = 0; t.current = 100.0 * 11 / 4096;
+  assert(encodeTarget(1, t, f) && f.data[10] == 0x64 && f.data[11] == 0x80);
+  t = Target{}; t.position = -1; t.rpm = -1; t.current = -11.0 / 4096;
+  assert(encodeTarget(60, t, f) && f.id == 0x5F1);
+  assert(get32(f.data) == 0x7FFFFFFF && get16(f.data + 4) == 32758 && get16(f.data + 10) == 32767);
+  t.position = MAX_POSITION; assert(encodeTarget(1, t, f));
+  t.position = -MAX_POSITION; assert(encodeTarget(1, t, f));
+  t.position = MAX_POSITION + 1; assert(!encodeTarget(1, t, f));
+  t = Target{}; t.rpm = 3000; assert(encodeTarget(1, t, f));
+  t.rpm = -3000; assert(encodeTarget(1, t, f));
+  t.rpm = 3000.1; assert(!encodeTarget(1, t, f));
+  t = Target{}; t.current = std::numeric_limits<double>::quiet_NaN(); assert(!encodeTarget(1, t, f));
+  t = Target{}; t.kp = -1; assert(!encodeTarget(1, t, f));
+  t = Target{}; t.kd = 655.36; assert(!encodeTarget(1, t, f));
+  t = Target{}; assert(!encodeTarget(0, t, f) && !encodeTarget(61, t, f));
+  assert(encodeControl(1, Mode::Position, false, f) && f.id == 0x506 && f.len == 8);
+  assert(f.data[0] == 0 && f.data[1] == 0 && f.data[2] == 2);
+  assert(!encodeControl(1, static_cast<Mode>(3), true, f));
+  Feedback d; f = feedback(true, Mode::Speed, 4, -1234, -5.5, 0x10);
+  assert(decode(1, f, d) && d.position == -1234 && d.rpm == -5.5 && d.current == 0);
+  assert(d.isStatus && d.mode == Mode::Speed && d.fault == 0x10 && d.motorType == 2 && d.voltageRaw == 0x8078);
+  assert(!decode(2, f, d));
+  f.len = 12; assert(!decode(1, f, d)); // Wrong status length.
+  f = feedback(false); assert(decode(1, f, d) && !d.isStatus);
+  f.data[0] = 9; assert(!decode(1, f, d)); // Wrong embedded node ID.
+  f = feedback(true); f.data[18] = 3; assert(!decode(1, f, d));
+  int32_t counts = 0; assert(countsFromDegrees(360, counts) && counts == 2097152);
+  assert(!countsFromDegrees(std::numeric_limits<double>::infinity(), counts));
+  std::puts("PASS protocol: manufacturer vectors, negative offsets, limits, IDs, malformed feedback");
+}
+void sessionTests() {
+  for (const auto mode : {Mode::Mit, Mode::Speed, Mode::Position}) {
+    FakeTransport tx; Controller c(1, tx);
+    assert(!c.arm(0) && !c.mode(mode, 0));
+    c.tick(1); assert(tx.frames.empty()); // Boot/idle sends no motor traffic.
+    advanceToArmed(c, tx, mode);
+    Target t; assert(c.targetAtDelta(mode == Mode::Speed ? 0 : 1, t));
+    if (mode == Mode::Mit) { t.kp = .008; t.kd = 1; }
+    if (mode == Mode::Speed) t.rpm = 1;
+    assert(c.setTarget(t, 100, 10));
+    assert(!c.setTarget(t, 100, 11)); // Cannot keep extending a running test.
+    assert(!c.mode(Mode::Speed, 11)); // Mode changes while armed rejected.
+    c.tick(20); assert(tx.frames.back().len == 12);
+    c.receive(feedback(true, mode, 4), 109); c.tick(110);
+    assert(c.stage() == Stage::Stopping && tx.frames.back().data[0] == 0);
+    c.receive(feedback(true, mode, 3), 111); c.tick(111);
+    assert(c.stage() == Stage::Idle);
+    for (const auto &frame : tx.frames) {
+      assert(frame.id == commandId(1) || frame.id == controlId(1));
+      if (frame.len == 8) assert(frame.data[1] == 0); // No zero/calibration.
+    }
+  }
+  std::puts("PASS sessions: all 3 modes, fresh stop/seed/run gates, bounded test, no implicit zero");
+}
+void splitFeedbackTests() {
+  FakeTransport tx; Controller c(1, tx);
+  assert(!c.replySample().seen && !c.statusSample().seen);
+  assert(!c.replySample().fresh(0, 150) && !c.statusSample().fresh(0, 150));
+
+  // A frame received at millis=0 is real data, not an unseen/default sample.
+  const Frame status = feedback(true, Mode::Mit, 3, 2159235, .2);
+  assert(c.receive(status, 0));
+  assert(c.statusSample().seen && c.statusSample().count == 1);
+  assert(c.statusSample().fresh(0, 150) && c.statusSample().rxMs == 0);
+  assert(!c.replySample().seen);
+
+  Frame reply = feedback(false, Mode::Mit, 3, 2162153, -3.2);
+  put16(reply.data + 8, 32768 + 7);
+  assert(c.receive(reply, 10));
+  assert(!c.measurement().isStatus && c.measurement().position == 2162153);
+  assert(c.replySample().count == 1 && c.replySample().rxMs == 10);
+  assert(std::abs(c.replySample().value.rpm + 3.2) < 1e-9);
+  assert(c.replySample().value.current == 7 * 11.0 / 4096);
+  assert(c.replySample().raw.id == 0x705 && c.replySample().raw.len == 12);
+  assert(std::equal(reply.data, reply.data + reply.len, c.replySample().raw.data));
+  assert(c.statusSample().value.position == 2159235 && c.statusSample().rxMs == 0);
+
+  // New status data must not refresh or overwrite an old reply after stopping.
+  assert(c.receive(feedback(true, Mode::Mit, 3, 2159000, .1), 20));
+  assert(c.measurement().isStatus && c.measurement().position == 2159000);
+  assert(c.statusSample().count == 2 && c.statusSample().rxMs == 20);
+  assert(c.replySample().count == 1 && c.replySample().value.position == 2162153);
+  assert(c.replySample().fresh(160, 150));
+  assert(!c.replySample().fresh(161, 150));
+  assert(c.statusSample().fresh(161, 150));
+
+  // Invalid/other-node frames must not change raw bytes, counters, or timestamps.
+  reply.data[0] = 0;
+  assert(!c.receive(reply, 30));
+  assert(!c.receive(feedback(true, Mode::Mit, 3, 0, 0, 0, 2), 31));
+  assert(c.replySample().count == 1 && c.replySample().rxMs == 10);
+  assert(c.replySample().raw.data[0] == 5);
+  assert(c.statusSample().count == 2 && c.statusSample().rxMs == 20);
+  assert(c.stage() == Stage::Idle && tx.frames.empty()); // Recording sends nothing.
+
+  FakeTransport wrapTx; Controller wrap(1, wrapTx);
+  assert(wrap.receive(status, 0xFFFFFFF0U));
+  assert(wrap.statusSample().age(15) == 31 && wrap.statusSample().fresh(15, 150));
+  assert(wrap.statusSample().age(135) == 151 && !wrap.statusSample().fresh(135, 150));
+  std::puts("PASS split feedback: interleaving, independent ages/counts/raw bytes, unseen data, invalid frames, rollover");
+}
+void safetyTests() {
+  {
+    FakeTransport tx; Controller c(1, tx); advanceToArmed(c, tx, Mode::Mit);
+    Target t; c.targetAtDelta(6, t); assert(!c.setTarget(t, 1000, 8));
+    c.targetAtDelta(1, t); t.current = .11; assert(!c.setTarget(t, 1000, 8));
+    t.current = 0; t.rpm = 11; assert(!c.setTarget(t, 1000, 8));
+    t.rpm = 0; t.kp = .009; assert(!c.setTarget(t, 1000, 8));
+    t.kp = 0; assert(!c.setTarget(t, 3001, 8));
+    c.tick(200); assert(c.stage() == Stage::Stopping);
+    assert(std::string(c.reason()) == "feedback timeout");
+    assert(tx.frames.back().len == 8 && tx.frames.back().data[0] == 0);
+    c.tick(900); assert(c.stage() == Stage::Fault);
+    assert(!c.clear(900));
+    c.receive(feedback(true), 901); assert(c.clear(901));
+    assert(c.stage() == Stage::Idle && !c.testing()); // Never auto resumes.
+  }
+  {
+    FakeTransport tx; Controller c(1, tx); advanceToArmed(c, tx, Mode::Mit);
+    c.receive(feedback(true, Mode::Mit, 5, 0, 0, 4), 10);
+    assert(c.stage() == Stage::Stopping);
+    c.receive(feedback(true), 11); c.tick(11); assert(c.stage() == Stage::Fault);
+    assert(c.clear(12));
+  }
+  {
+    FakeTransport tx; Controller c(1, tx); advanceToArmed(c, tx, Mode::Mit);
+    Frame high = feedback(false); put16(high.data + 8, 32768 + 300);
+    c.receive(high, 10); c.receive(feedback(false), 10); c.tick(10);
+    assert(c.stage() == Stage::Stopping); // Good later samples cannot erase a trip.
+  }
+  {
+    FakeTransport tx; Controller c(1, tx); advanceToArmed(c, tx, Mode::Mit);
+    int32_t p; countsFromDegrees(31, p);
+    c.receive(feedback(false, Mode::Mit, 4, p), 10); assert(c.stage() == Stage::Stopping);
+  }
+  {
+    FakeTransport tx; Controller c(1, tx); advanceToArmed(c, tx, Mode::Mit);
+    // Replies must not hide a missing 20-byte status/fault stream.
+    c.receive(feedback(false), 160); c.tick(160); assert(c.stage() == Stage::Stopping);
+  }
+  {
+    FakeTransport tx; Controller c(1, tx); advanceToArmed(c, tx, Mode::Mit);
+    tx.accept = false; c.tick(12); assert(c.stage() == Stage::Stopping);
+  }
+  {
+    FakeTransport tx; Controller c(1, tx); advanceToArmed(c, tx, Mode::Mit);
+    c.receive(feedback(true, Mode::Speed, 4), 10); c.tick(10);
+    assert(c.stage() == Stage::Stopping);
+  }
+  {
+    FakeTransport tx; Controller c(1, tx); advanceToArmed(c, tx, Mode::Mit);
+    c.receive(feedback(true, Mode::Mit, 4), 10007); c.tick(10007);
+    assert(c.stage() == Stage::Stopping); // Session timeout even without a target command.
+  }
+  {
+    FakeTransport tx; Controller c(1, tx); const uint32_t t = 0xFFFFFFF0;
+    advanceToArmed(c, tx, Mode::Speed, t);
+    Target target; c.targetAtDelta(0, target); target.rpm = -1;
+    assert(c.setTarget(target, 100, t + 8));
+    c.receive(feedback(true, Mode::Speed, 4), t + 109); c.tick(t + 109);
+    assert(c.stage() == Stage::Stopping); // millis rollover.
+  }
+  {
+    FakeTransport tx; Controller c(1, tx);
+    Frame wrongType = feedback(true); wrongType.data[19] = 1;
+    c.receive(wrongType, 0); assert(!c.arm(1));
+  }
+  {
+    FakeTransport tx; Controller c(1, tx);
+    c.receive(feedback(true), 0); assert(c.arm(1));
+    c.receive(feedback(true), 2); c.tick(2);
+    assert(c.stage() == Stage::WaitSeed);
+    for (uint32_t now = 20; now <= 620; now += 20) {
+      c.receive(feedback(true), now); c.tick(now);
+    }
+    assert(c.stage() == Stage::Stopping); // Status alone cannot acknowledge the seed.
+    for (const auto &f : tx.frames) if (f.len == 8) assert(f.data[0] == 0);
+  }
+  {
+    FakeTransport tx; Controller c(1, tx);
+    c.receive(feedback(true), 0); assert(c.arm(1));
+    c.receive(feedback(true), 2); c.tick(2);
+    c.receive(feedback(false), 3); c.tick(3); assert(c.stage() == Stage::WaitRun);
+    Target t; assert(c.targetAtDelta(1, t)); assert(!c.setTarget(t, 100, 4));
+    // A fresh status that remains STOPPED cannot report successful arm.
+    c.receive(feedback(true), 4); c.tick(4); assert(c.stage() == Stage::WaitRun);
+    c.stop(5); c.tick(25); assert(c.stage() == Stage::Stopping);
+    c.receive(feedback(true), 26); c.tick(26); assert(c.stage() == Stage::Idle);
+  }
+  std::puts("PASS safety: limits, stale status, faults, current/travel excursions, TX failure, mode drift, timeouts, rollover");
+}
+
+void queuedFeedbackTests() {
+  {
+    FakeTransport tx; Controller c(1,tx); advanceToArmed(c,tx,Mode::Mit);
+    const size_t before=tx.frames.size();
+    assert(!c.receive(feedback(true,Mode::Mit,4),200,20));
+    c.tick(200);
+    assert(c.stage()==Stage::Stopping && !c.fresh(200));
+    assert(c.statusSample().rxMs==6);
+    for(size_t i=before;i<tx.frames.size();++i) assert(tx.frames[i].len==8 && tx.frames[i].data[0]==0);
+  }
+  for(uint32_t base : {0U,0xFFFFFFF0U}) {
+    FakeTransport tx; Controller c(1,tx);
+    c.receive(feedback(true),base); assert(c.arm(base+10));
+    c.receive(feedback(true),base+11,base+9); c.tick(base+11); assert(c.stage()==Stage::WaitStop);
+    c.receive(feedback(true),base+12,base+10); c.tick(base+12); assert(c.stage()==Stage::WaitStop);
+    c.receive(feedback(true),base+13,base+11); c.tick(base+13); assert(c.stage()==Stage::WaitSeed);
+    c.receive(feedback(false),base+14,base+12); c.tick(base+14); assert(c.stage()==Stage::WaitSeed);
+    c.receive(feedback(false),base+15,base+13); c.tick(base+15); assert(c.stage()==Stage::WaitSeed);
+    c.receive(feedback(false),base+16,base+14); c.tick(base+16); assert(c.stage()==Stage::WaitRun);
+    c.receive(feedback(true,Mode::Mit,4),base+17,base+15); c.tick(base+17); assert(c.stage()==Stage::WaitRun);
+    c.receive(feedback(true,Mode::Mit,4),base+18,base+16); c.tick(base+18); assert(c.stage()==Stage::WaitRun);
+    c.receive(feedback(true,Mode::Mit,4),base+19,base+17); c.tick(base+19); assert(c.stage()==Stage::Armed);
+    c.stop(base+20);
+    c.receive(feedback(true),base+21,base+19); c.tick(base+21); assert(c.stage()==Stage::Stopping);
+    c.receive(feedback(true),base+22,base+20); c.tick(base+22); assert(c.stage()==Stage::Stopping);
+    c.receive(feedback(true),base+23,base+21); c.tick(base+23); assert(c.stage()==Stage::Idle);
+  }
+  {
+    FakeTransport tx; Controller c(1,tx); advanceToArmed(c,tx,Mode::Mit);
+    tx.accept=false; c.stop(10);
+    c.receive(feedback(true),11); c.tick(11); assert(c.stage()==Stage::Stopping);
+    tx.accept=true; c.tick(30);
+    c.receive(feedback(true),31,20); c.tick(31); assert(c.stage()==Stage::Stopping);
+    c.receive(feedback(true),32,31); c.tick(32); assert(c.stage()==Stage::Idle);
+  }
+  std::puts("PASS queued feedback: expired RX cannot revive control, pre-request/same-ms stop/seed/run gates, rejected-stop retry and millis rollover");
+}
+int main() { protocolTests(); splitFeedbackTests(); sessionTests(); safetyTests(); queuedFeedbackTests(); }
+

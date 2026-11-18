@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>X25S Debug Plan</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Noto+Serif+SC:wght@400;600;700&display=swap" rel="stylesheet">
+<style>
+:root{
+  --bg:#faf8f5; --ink:#2b2622; --muted:#7a6f66; --rule:#e4ddd3; --card:#fffdf9;
+  --accent:#a8432a; --ok:#3f7a4a; --warn:#b07a1c; --bad:#a8432a; --code:#f1ece4;
+}
+@media (prefers-color-scheme: dark){
+  :root:not([data-theme="light"]){
+    --bg:#1c1a18; --ink:#ece6de; --muted:#a59a8f; --rule:#3a3530; --card:#24211e;
+    --accent:#e08a6c; --ok:#7fbf8a; --warn:#e0b25c; --bad:#e08a6c; --code:#2e2a26;
+  }
+}
+:root[data-theme="dark"]{
+  --bg:#1c1a18; --ink:#ece6de; --muted:#a59a8f; --rule:#3a3530; --card:#24211e;
+  --accent:#e08a6c; --ok:#7fbf8a; --warn:#e0b25c; --bad:#e08a6c; --code:#2e2a26;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font-family:"Noto Serif SC",Georgia,serif;line-height:1.75;font-size:16px}
+main{max-width:1040px;margin:0 auto;padding:48px 16px 80px}
+header{border-bottom:2px solid var(--ink);padding-bottom:18px;margin-bottom:28px}
+.kicker{font-size:13px;letter-spacing:.18em;color:var(--accent);text-transform:uppercase}
+h1{font-size:34px;line-height:1.25;margin:6px 0 10px}
+.dek{color:var(--muted);font-size:17px;margin:0}
+h2{font-size:22px;margin:44px 0 12px;padding-top:10px;border-top:1px solid var(--rule)}
+h3{font-size:17px;margin:22px 0 6px}
+p{margin:10px 0}
+.lede::first-letter{float:left;font-size:58px;line-height:.9;padding:6px 8px 0 0;color:var(--accent);font-weight:700}
+.cols{display:grid;grid-template-columns:2fr 1fr;gap:32px}
+aside{border-left:3px solid var(--accent);padding-left:14px;color:var(--muted);font-size:14px}
+aside b{color:var(--ink)}
+table{width:100%;border-collapse:collapse;margin:12px 0;font-size:14.5px}
+th,td{border-bottom:1px solid var(--rule);padding:8px 8px;text-align:left;vertical-align:top}
+th{font-weight:600;color:var(--muted);font-size:13px;letter-spacing:.04em}
+code{background:var(--code);padding:1px 5px;border-radius:3px;font-size:13.5px;font-family:ui-monospace,Menlo,monospace}
+pre{background:var(--code);padding:12px 14px;border-radius:6px;overflow-x:auto;font-size:13px;line-height:1.55}
+.tag{display:inline-block;font-size:12px;padding:1px 8px;border-radius:10px;border:1px solid currentColor;white-space:nowrap}
+.ok{color:var(--ok)} .warn{color:var(--warn)} .bad{color:var(--bad)}
+.card{background:var(--card);border:1px solid var(--rule);border-radius:8px;padding:14px 18px;margin:14px 0}
+.phase{display:grid;grid-template-columns:64px 1fr;gap:14px;margin:18px 0}
+.phase .n{font-size:40px;font-weight:700;color:var(--accent);line-height:1}
+.verdict{font-size:19px;font-weight:600;border-left:4px solid var(--accent);padding:6px 14px;margin:18px 0}
+.small{font-size:13.5px;color:var(--muted)}
+.tablewrap{overflow-x:auto}
+@media (max-width:760px){.cols{grid-template-columns:1fr}h1{font-size:26px}.phase{grid-template-columns:40px 1fr}.phase .n{font-size:28px}}
+</style>
+</head>
+<body>
+<main>
+<header>
+  <div class="kicker">X25S-UZ50-MH-3 · ESP32-S3 + MCP2518FD · 2026-11-17</div>
+  <h1>电机“不动”的问题定位与后续调试方案</h1>
+  <p class="dek">依据：项目源码、厂家手册 V20260204、11-13 至 11-16 的 Codex 调试对话与串口日志。</p>
+</header>
+
+<div class="cols">
+<section>
+<p class="lede">通信链路已经打通，协议编码与手册一致，状态机也能完成切换、使能和停机确认。现在的问题是：电机已进入运行状态 <code>state=4</code>，但输出轴看不到动作，停机后反馈角度还会回跳。综合日志判断，<b>这更可能是测试量太小，而不是驱动程序写错</b>。当前限幅都按协议单位设置。若协议单位对应转子侧，再经过 50:1 减速，输出轴的目标动作只有约 0.02° 到 0.1°。转子侧在 1–3 rpm 下又处于黏滑区，因此出现了“走不动 → 突然跳一下 → 松开后弹回”的现象。</p>
+<div class="verdict">结论：先确认单位与减速比，再用足够大的转子侧行程和转速复测；不要先怀疑 CAN 或协议编码。</div>
+</section>
+<aside>
+  <p><b>已排除</b><br>CAN FD 1M/4M 配置、终端电阻、收发器、报文 ID/字节序/换算（手册示例逐字节通过）、状态机流程。</p>
+  <p><b>未确认</b><br>协议角度/速度属于转子轴还是输出轴；位置模式速度字段语义；状态帧 Data17=0 的含义。</p>
+  <p><b>待烧录</b><br>11-16 修复的 3 个 P1 问题（RX 队列竞争、旧帧时间戳、停机确认时序）。主机测试今天复跑全部 PASS，尚未上板。</p>
+</aside>
+</div>
+
+<h2>一、关键证据（来自实测日志）</h2>
+<div class="tablewrap">
+<table>
+<tr><th>测试</th><th>命令期望（协议单位）</th><th>实测反馈</th><th>停机后</th></tr>
+<tr><td><code>pos 1 0 1000</code></td><td>+1°</td><td>373.0 → <b>374.000</b>，精确到位</td><td>约 21 ms 内回到 372.95°</td></tr>
+<tr><td><code>speed 2 1000</code></td><td>2 rpm × 1 s = <b>12°</b></td><td>仅 +0.66°，电流 0.12 A</td><td>回到 <b>372.93°</b>，与起点几乎相同</td></tr>
+<tr><td><code>speed 3 3000</code></td><td>3 rpm × 2.1 s ≈ <b>38°</b></td><td>+8°，随后突跳到 30.7 rpm / 0.26 A，触发软件速度保护</td><td>−117 rpm，位置从 380.9° 回落</td></tr>
+<tr><td><code>mit 1 0 0.008 1 0 1000</code></td><td>+1°，Kp 约合 7.2 A/rad</td><td>+0.49°</td><td>回跳</td></tr>
+</table>
+</div>
+<p class="small">日志来源：<code>~/Desktop/devttyusbmodem11101_2026_11_16.*.txt</code>，以及 Codex 附件中 18:25 粘贴的 speed 测试记录。</p>
+
+<h2>二、根因分析</h2>
+<h3>1. 测试量级大概率小了 1–2 个数量级 <span class="tag bad">主因</span></h3>
+<p>手册中的速度模式示例是 <b>2000 rpm</b>，位置示例是 <code>0x20000001</code>，约等于 256 圈。速度码值范围为 ±3000 rpm，编码器为 21 位多圈。这些量级只适合转子侧，不适合 50:1 减速后的输出轴。型号中的 UZ50 也与 50:1 规格对应。由此推算，当前限幅 <code>MAX_TARGET_DELTA_DEG=5</code> 对应输出轴约 0.1°，<code>MAX_COMMAND_RPM=10</code> 对应输出轴约 0.2 rpm，肉眼看不到。<span class="warn">这一判断仍是推断，需要用第一阶段的手转测试实测确认。</span></p>
+
+<h3>2. 低速黏滑与弹性回弹 <span class="tag warn">解释回跳与异常速度</span></h3>
+<p>转子在 2–3 rpm 下，内部固定增益的速度环克服不了齿槽转矩、减速器静摩擦和弹性。电流逐步上升，转子和传动链先被“拧紧”，随后突然滑动，出现 30.7 rpm 的尖峰。停机后电流归零，储存的弹性能量或齿槽定位力把转子拉回附近的稳定位置，于是出现 −117 rpm 并回到约 372.93°。两次不同测试停机后都回到同一角度，与齿槽或机械定位点吻合。<b>这不是编码错误，也不是 ESP32 发出了“回零”命令。</b></p>
+
+<h3>3. 需要排除的次要可能 <span class="tag warn">待验证</span></h3>
+<ul>
+<li><b>机械卡滞 / 传动受阻</b>：如果第二阶段把转速提高到 100 rpm 以上仍跟不上，并且电流持续上升，就应转向这一方向。</li>
+<li><b>零点校准状态</b>：状态帧 Data17=0x00，手册定义为“空闲”。它既可能表示未执行过校准，也可能只表示当前没有在校准。位置环能精确停在 374.000°，说明编码器基本可用，但仍应请厂家确认。<b>不要自行发送 <code>0x507</code> 校准帧。</b></li>
+<li><b>位置模式速度字段</b>：手册写明 0009 帧“用于设置位置和速度”，速度字段可能是轨迹限速。速度填 0 时位置仍能到位，因此不是主因，但需要用对照实验确认。</li>
+</ul>
+
+<h2>三、后续调试方案</h2>
+
+<div class="phase"><div class="n">0</div><div>
+<h3>烧录当前固件（含 P1 修复）并做基线检查</h3>
+<pre>pio run -e esp32s3 -t upload
+# 串口逐行：
+help        # 确认含 split-feedback-v1
+stream on
+stop
+status      # 期望 IDLE, fresh=1, state=3, fault=0</pre>
+<p class="small">风险低。目的：后续数据基于修复后的固件。</p>
+</div></div>
+
+<div class="phase"><div class="n">1</div><div>
+<h3>手转输出轴，实测单位与减速比 <span class="tag ok">零风险 · 不改代码</span></h3>
+<p>电机保持 <code>IDLE</code> / <code>state=3</code>，此时不输出力矩。打开 <code>stream on</code>，在输出法兰贴一张角度纸，<b>缓慢手转 90°</b>，记录 <code>p_deg</code> 的变化量 Δp。</p>
+<div class="tablewrap"><table>
+<tr><th>Δp 约为</th><th>结论</th><th>后续</th></tr>
+<tr><td>≈ 4500°（12.5 圈）</td><td>转子侧，减速比 50:1</td><td>按第二阶段放大限幅</td></tr>
+<tr><td>≈ 90°</td><td>输出侧</td><td>当前测试量级合理 → 转向机械卡滞或校准问题，联系厂家</td></tr>
+<tr><td>转不动</td><td>反驱力矩过大</td><td>跳过，直接进入第二阶段并观察输出轴</td></tr>
+</table></div>
+</div></div>
+
+<div class="phase"><div class="n">2</div><div>
+<h3>放大限幅，速度模式阶梯测试 <span class="tag warn">需改 config.h</span></h3>
+<p>按 50:1 假设调整 <a href="../../include/config.h">include/config.h</a>，供电限流保持 1.2 A：</p>
+<pre>MAX_COMMAND_RPM   10   → 300
+MAX_FEEDBACK_RPM  30   → 450   // ~1.5× command; spikes near breakaway
+MAX_TARGET_DELTA_DEG 5 → 900   // ≈18° at output
+MAX_TRAVEL_DEG    30   → 1800  // ≈36° at output
+MAX_FEEDBACK_A    0.50 (keep)
+MAX_KP            0.008 (keep)</pre>
+<p>测试顺序为 <code>mode speed → arm → speed N 2000</code>，N 依次取 <b>30 → 60 → 120 → 240</b>。每档记录稳态 rpm、电流和输出轴转角。</p>
+<p><b>判据：</b>若反馈 rpm 稳定接近 N，且输出轴转角 ≈ N/50 × 6°/s × 2 s（120 rpm 对应约 29°），说明电机正常，减速比也同时得到验证。若高转速下仍不跟随，且电流贴近 0.5 A，则判定为机械或驱动异常，停止测试并联系厂家。</p>
+</div></div>
+
+<div class="phase"><div class="n">3</div><div>
+<h3>位置模式：确认速度字段语义</h3>
+<p>同一目标做对照：<code>pos 360 0 3000</code> 与 <code>pos 360 60 3000</code>。比较到位时间和最大反馈 rpm。如果后者明显受限在约 60 rpm，说明速度字段就是轨迹限速。另做一次 <code>pos 360 60 3000</code> 后停机，观察回跳量是否仍约 1°。回跳量不随行程增大，说明它是局部齿槽或弹性回落，可以接受。</p>
+</div></div>
+
+<div class="phase"><div class="n">4</div><div>
+<h3>MIT 模式最后测，注意电流</h3>
+<p>手册中 Kp = kact × 0.001115，因此 Kp=0.008 对应约 <b>7.2 A/rad</b>。目标偏差 90° 时要求约 11 A，会立刻触发保护或使供电进入 CC。建议使用 <code>mit 10 0 0.004 1 0 2000</code>：偏差 10°、Kp 0.004，约需 0.31 A；确认动作后再逐步加大偏差或 Kp。</p>
+</div></div>
+
+<h2>四、同步给厂家的问题（建议补充到已发消息）</h2>
+<div class="card">
+<ol>
+<li>协议位置与速度是否为<b>电机转子侧</b>？X25S-UZ50 的减速比是否为 50:1？</li>
+<li>速度模式与位置模式的<b>最低稳定转速</b>是多少？1–3 rpm 下是否会出现黏滑？</li>
+<li>位置模式中目标帧的速度字段是否表示轨迹限速？填 0 时如何处理？</li>
+<li>状态帧 Data17=0（空闲）是否表示出厂已完成编码器零点校准？是否需要用户执行校准？</li>
+</ol>
+</div>
+
+<h2>五、本次核对范围</h2>
+<p class="small">已读：<code>src/main.cpp</code>、<code>lib/vaxor/src/{protocol,controller}.h</code>、<code>include/{config,can_settings}.h</code>、手册全文、<code>docs/SOURCES.md</code>，以及 4 组 Codex 会话（11-13 至 11-16）。今天在本机复跑 <code>tests/run.sh</code>，结果全部 PASS。没有修改任何源码，也没有烧录。减速比与单位侧为推断，第一阶段即可实测确认。</p>
+</main>
+</body>
+</html>
