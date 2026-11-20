@@ -8,7 +8,19 @@ struct Limits {
   double feedforwardA = .1, feedbackA = .5, kp = .008, kd = 1;
   uint32_t maxTestMs = 3000, sessionMs = 10000, feedbackMs = 150;
   uint32_t transitionMs = 600, periodMs = 5;
+  // Live (continuous) control: own deadline, host heartbeat, per-period target slew,
+  // and a model-predicted MIT current ceiling as a fraction of feedbackA.
+  uint32_t liveMaxMs = 60000, hostTimeoutMs = 500;
+  double liveStepDeg = 40, livePredictedFrac = 0.85;
 };
+// MIT current model verified on the bench (manual V20260204 gain scaling).
+inline double mitKpAmpsPerRad(double kp) { return kp / 0.001115; }
+inline double mitKdAmpsPerRadS(double kd) { return kd / 85.636; }
+constexpr double RPM_TO_RADS = 3.14159265358979323846 / 30.0;
+inline double predictedMitCurrent(const Target &t, const Feedback &m) {
+  const double perr = protocolDegrees(int64_t(t.position) - m.position) * 3.14159265358979323846 / 180.0;
+  return mitKpAmpsPerRad(t.kp) * perr + mitKdAmpsPerRadS(t.kd) * (t.rpm - m.rpm) * RPM_TO_RADS + t.current;
+}
 class Transport {
 public:
   virtual bool send(const Frame &) = 0; // True = queued, NOT motor acknowledgement.
@@ -48,6 +60,24 @@ struct TripSample {
   double rpm = 0, current = 0, deltaDeg = 0;
   bool isStatus = false;
 };
+enum class Run { None, Test, Live };
+// What a live target source sees each period. `reply` is the 200 Hz reply stream
+// (not the reply/status-mixed measurement); dtMs is measured, not assumed.
+struct LiveContext {
+  const FeedbackSample &reply;
+  const Feedback &status;
+  int32_t anchor;
+  uint32_t now, dtMs, elapsedMs;
+  const Target &previous;
+};
+enum class LiveStep { Send, Stop, Fault };
+class TargetSource {
+public:
+  // Fill `out` for this period. Stop = normal end; Fault = trip with faultReason().
+  virtual LiveStep next(const LiveContext &ctx, Target &out) = 0;
+  virtual const char *faultReason() const { return "live source fault"; }
+  virtual ~TargetSource() = default;
+};
 class Controller {
 public:
   Controller(uint8_t node, Transport &transport, Limits limits = {})
@@ -68,7 +98,7 @@ public:
     measurement_ = f; lastMeasurement_ = rxMs; haveMeasurement_ = true;
     if (f.isStatus) { status_ = f; lastStatus_ = rxMs; haveStatus_ = true; ++statusSeq_; }
     else ++replySeq_;
-    if (testing_) {
+    if (run_ != Run::None) {
       peaks_.rpm = std::max(peaks_.rpm, std::abs(f.rpm));
       peaks_.current = std::max(peaks_.current, std::abs(f.current));
       if (anchorValid_) peaks_.deltaDeg = std::max(peaks_.deltaDeg, std::abs(deltaDeg(f)));
@@ -112,16 +142,38 @@ public:
   }
   bool setTarget(const Target &t, uint32_t durationMs, uint32_t now) {
     Frame check;
-    if (stage_ != Stage::Armed || testing_ || !fresh(now) || !anchorValid_ ||
-        durationMs < 100 || durationMs > limits_.maxTestMs ||
-        std::abs(protocolDegrees(int64_t(t.position) - anchor_)) > limits_.targetDeg ||
-        std::abs(t.rpm) > limits_.commandRpm || t.kp > limits_.kp || t.kd > limits_.kd ||
-        std::abs(t.current) > limits_.feedforwardA || !encodeTarget(node_, t, check)) return false;
-    if (selected_ != Mode::Mit && (t.kp != 0 || t.kd != 0 || t.current != 0)) return false;
-    target_ = t; testStarted_ = now; testDuration_ = durationMs; testing_ = true;
+    (void)check;
+    if (stage_ != Stage::Armed || run_ != Run::None || !fresh(now) ||
+        durationMs < 100 || durationMs > limits_.maxTestMs || !validTarget(t)) return false;
+    target_ = t; testStarted_ = now; testDuration_ = durationMs; run_ = Run::Test;
     peaks_ = TestPeaks{};
     return true;
   }
+  // Common envelope for one-shot tests and live targets.
+  bool validTarget(const Target &t) const {
+    Frame check;
+    if (!anchorValid_ ||
+        std::abs(protocolDegrees(int64_t(t.position) - anchor_)) > limits_.targetDeg ||
+        std::abs(t.rpm) > limits_.commandRpm || t.kp < 0 || t.kp > limits_.kp ||
+        t.kd < 0 || t.kd > limits_.kd || std::abs(t.current) > limits_.feedforwardA ||
+        !encodeTarget(node_, t, check)) return false;
+    return selected_ == Mode::Mit || (t.kp == 0 && t.kd == 0 && t.current == 0);
+  }
+  // Continuous MIT control from `source` until stop, fault, heartbeat loss or liveMaxMs.
+  bool startLive(TargetSource *source, uint32_t now) {
+    if (!source || stage_ != Stage::Armed || run_ != Run::None || selected_ != Mode::Mit ||
+        !fresh(now) || !anchorValid_ || !replySample_.fresh(now, limits_.feedbackMs)) return false;
+    source_ = source; run_ = Run::Live; liveStart_ = lastHost_ = lastLiveSend_ = now;
+    peaks_ = TestPeaks{};
+    return true;
+  }
+  void hostAlive(uint32_t now) { lastHost_ = now; }
+  // Only while nothing is active; limits never change under a running motor.
+  bool setLimits(const Limits &l) {
+    if (stage_ != Stage::Idle && stage_ != Stage::Fault) return false;
+    limits_ = l; return true;
+  }
+  const Limits &limits() const { return limits_; }
   bool targetAtDelta(double deltaDeg, Target &out) const {
     int32_t delta;
     if (!anchorValid_ || !countsFromDegrees(deltaDeg, delta)) return false;
@@ -143,8 +195,11 @@ public:
         trip("travel limit", now);
       }
     }
-    if (stage_ == Stage::Armed &&
-        ((testing_ && now - testStarted_ >= testDuration_) || now - armedAt_ >= limits_.sessionMs)) {
+    if (stage_ == Stage::Armed && run_ == Run::Live) {
+      if (now - lastHost_ > limits_.hostTimeoutMs) trip("host heartbeat lost", now);
+      else if (now - liveStart_ >= limits_.liveMaxMs) beginStop(now);
+    } else if (stage_ == Stage::Armed &&
+        ((run_ == Run::Test && now - testStarted_ >= testDuration_) || now - armedAt_ >= limits_.sessionMs)) {
       beginStop(now);
     } else if (active() && stage_ != Stage::Armed && now - entered_ > limits_.transitionMs) {
       trip("transition timeout", now);
@@ -198,6 +253,7 @@ public:
       if (status_.state != 4 || status_.mode != selected_) { trip("unexpected state/mode", now); return; }
     }
     if (now - lastTx_ >= limits_.periodMs) {
+      if (stage_ == Stage::Armed && run_ == Run::Live && !nextLiveTarget(now)) return;
       if (!sendTarget()) { trip("target TX rejected", now); return; }
       lastTx_ = now;
     }
@@ -212,7 +268,9 @@ public:
   bool hasStatus() const { return haveStatus_; }
   uint32_t statusAge(uint32_t now) const { return now - lastStatus_; }
   const char *reason() const { return reason_; }
-  bool testing() const { return testing_; }
+  bool testing() const { return run_ != Run::None; }
+  Run run() const { return run_; }
+  const Target &target() const { return target_; }
   int32_t anchor() const { return anchor_; }
   const TestPeaks &peaks() const { return peaks_; }
   const TripSample &tripSample() const { return tripSample_; }
@@ -240,6 +298,24 @@ private:
     return stage_ == Stage::WaitStop || stage_ == Stage::WaitSeed ||
            stage_ == Stage::WaitRun || stage_ == Stage::Armed;
   }
+  // Ask the live source for this period's target and apply the live-only envelope.
+  bool nextLiveTarget(uint32_t now) {
+    if (!replySample_.fresh(now, limits_.feedbackMs)) { trip("live feedback stale", now); return false; }
+    const LiveContext ctx{replySample_, status_, anchor_, now, now - lastLiveSend_, now - liveStart_, target_};
+    Target t = target_;
+    const LiveStep step = source_->next(ctx, t);
+    if (step == LiveStep::Stop) { beginStop(now); return false; }
+    if (step == LiveStep::Fault) { trip(source_->faultReason(), now); return false; }
+    if (!validTarget(t)) { trip("live target outside limits", now); return false; }
+    if (std::abs(protocolDegrees(int64_t(t.position) - target_.position)) > limits_.liveStepDeg) {
+      trip("live target step too large", now); return false;
+    }
+    if (std::abs(predictedMitCurrent(t, replySample_.value)) > limits_.livePredictedFrac * limits_.feedbackA) {
+      trip("live predicted current too high", now); return false;
+    }
+    target_ = t; lastLiveSend_ = now;
+    return true;
+  }
   bool sendControl(bool run) {
     Frame f; return encodeControl(node_, selected_, run, f) && tx_.send(f);
   }
@@ -251,7 +327,7 @@ private:
     if (!sendControl(false)) trip("stop TX rejected", now);
   }
   void beginStop(uint32_t now) {
-    testing_ = false; pendingArm_ = false; anchorValid_ = false;
+    run_ = Run::None; source_ = nullptr; pendingArm_ = false; anchorValid_ = false;
     baselineStatus_ = statusSeq_; entered_ = lastTx_ = now; stage_ = Stage::Stopping;
     // Best effort; repeat until a newer stopped status confirms it.
     stopAfter_ = now; stopQueued_ = sendControl(false);
@@ -267,7 +343,10 @@ private:
   TestPeaks peaks_{};
   TripSample tripSample_{};
   bool haveStatus_ = false, haveMeasurement_ = false, pendingArm_ = false;
-  bool anchorValid_ = false, fault_ = false, testing_ = false, stopQueued_ = false;
+  bool anchorValid_ = false, fault_ = false, stopQueued_ = false;
+  Run run_ = Run::None;
+  TargetSource *source_ = nullptr;
+  uint32_t liveStart_ = 0, lastHost_ = 0, lastLiveSend_ = 0;
   uint32_t stopAfter_ = 0;
   int32_t anchor_ = 0;
   uint32_t lastStatus_ = 0, lastMeasurement_ = 0, statusSeq_ = 0, replySeq_ = 0;

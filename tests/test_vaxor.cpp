@@ -325,5 +325,100 @@ void tripDetailTests() {
   }
   std::puts("PASS trip detail: split current/speed reasons, first tripping frame kept, per-test peaks and resets");
 }
-int main() { protocolTests(); splitFeedbackTests(); sessionTests(); safetyTests(); queuedFeedbackTests(); tripDetailTests(); }
+// Scripted live source: ramps position by `step` counts per period, records dt.
+struct RampSource : TargetSource {
+  int32_t step = 0; double kp = 0, kd = 0, ff = 0; LiveStep mode = LiveStep::Send;
+  std::vector<uint32_t> dts; unsigned calls = 0;
+  LiveStep next(const LiveContext &ctx, Target &out) override {
+    ++calls; dts.push_back(ctx.dtMs);
+    out = ctx.previous; out.position += step; out.kp = kp; out.kd = kd; out.current = ff;
+    return mode;
+  }
+  const char *faultReason() const override { return "ramp fault"; }
+};
+// Feed fresh reply + status frames and tick once per ms from t0 to t1 (exclusive).
+void runLive(Controller &c, uint32_t t0, uint32_t t1, int32_t pos = 0, bool hb = true) {
+  for (uint32_t t = t0; t < t1; ++t) {
+    c.receive(feedback(false, Mode::Mit, 4, pos), t);
+    if (t % 20 == 0) c.receive(feedback(true, Mode::Mit, 4, pos), t);
+    if (hb) c.hostAlive(t);
+    c.tick(t);
+    if (c.stage() != Stage::Armed) return;
+  }
+}
+void liveTests() {
+  {
+    FakeTransport tx; Controller c(1, tx); RampSource src;
+    assert(!c.startLive(&src, 0)); // Not armed.
+    advanceToArmed(c, tx, Mode::Mit);
+    assert(!c.startLive(nullptr, 7));
+    c.receive(feedback(false, Mode::Mit, 4), 7);
+    assert(c.startLive(&src, 7) && c.testing() && c.run() == Run::Live);
+    Target t; c.targetAtDelta(1, t); assert(!c.setTarget(t, 1000, 8)); // One run at a time.
+    Limits l; assert(!c.setLimits(l)); // Never while armed.
+    src.step = 100; // ~0.017 deg per period.
+    const size_t before = tx.frames.size();
+    runLive(c, 8, 60);
+    assert(c.stage() == Stage::Armed && src.calls >= 9);
+    assert(tx.frames.size() > before && tx.frames.back().len == 12);
+    for (size_t i = 1; i < src.dts.size(); ++i) assert(src.dts[i] >= 5 && src.dts[i] <= 6);
+    assert(c.target().position == int32_t(src.calls) * 100);
+    // Past the 10 s arm session: live is governed by liveMaxMs, not sessionMs.
+    src.step = 0; runLive(c, 60, 10100);
+    assert(c.stage() == Stage::Armed);
+  }
+  {
+    FakeTransport tx; Controller c(1, tx); RampSource src; advanceToArmed(c, tx, Mode::Mit);
+    c.receive(feedback(false, Mode::Mit, 4), 7); assert(c.startLive(&src, 7));
+    runLive(c, 8, 600, 0, false); // Host silent > 500 ms.
+    assert(c.stage() == Stage::Stopping && std::string(c.reason()) == "host heartbeat lost");
+  }
+  {
+    Limits l; l.liveMaxMs = 200;
+    FakeTransport tx; Controller c(1, tx, l); RampSource src; advanceToArmed(c, tx, Mode::Mit);
+    c.receive(feedback(false, Mode::Mit, 4), 7); assert(c.startLive(&src, 7));
+    runLive(c, 8, 400);
+    assert(c.stage() == Stage::Stopping && std::string(c.reason()) == "none"); // Normal end.
+    assert(!c.testing() && tx.frames.back().len == 8 && tx.frames.back().data[0] == 0);
+  }
+  const auto expectTrip = [](RampSource src, const char *why) {
+    FakeTransport tx; Controller c(1, tx); advanceToArmed(c, tx, Mode::Mit);
+    c.receive(feedback(false, Mode::Mit, 4), 7); assert(c.startLive(&src, 7));
+    runLive(c, 8, 100);
+    assert(c.stage() == Stage::Stopping);
+    if (std::string(c.reason()) != why) { std::printf("got '%s' want '%s'\n", c.reason(), why); assert(false); }
+  };
+  { RampSource s; s.kp = 0.009; expectTrip(s, "live target outside limits"); }
+  { RampSource s; s.step = 400000; expectTrip(s, "live target outside limits"); }   // > targetDeg (5)
+  { Limits l; RampSource s; s.step = 25000; // 4.3 deg/period within targetDeg but too fast for 2 deg slew
+    FakeTransport tx; l.liveStepDeg = 2; Controller c(1, tx, l); advanceToArmed(c, tx, Mode::Mit);
+    c.receive(feedback(false, Mode::Mit, 4), 7); assert(c.startLive(&s, 7)); runLive(c, 8, 50);
+    assert(std::string(c.reason()) == "live target step too large"); }
+  { RampSource s; s.step = 20000; s.kp = 0.008; expectTrip(s, "live predicted current too high"); } // 3.4 deg * 0.125 A
+  { RampSource s; s.mode = LiveStep::Fault; expectTrip(s, "ramp fault"); }
+  {
+    FakeTransport tx; Controller c(1, tx); RampSource src; src.mode = LiveStep::Stop; advanceToArmed(c, tx, Mode::Mit);
+    c.receive(feedback(false, Mode::Mit, 4), 7); assert(c.startLive(&src, 7));
+    runLive(c, 8, 50); assert(c.stage() == Stage::Stopping && std::string(c.reason()) == "none");
+  }
+  {
+    FakeTransport tx; Controller c(1, tx); RampSource src; advanceToArmed(c, tx, Mode::Speed);
+    c.receive(feedback(false, Mode::Speed, 4), 7); assert(!c.startLive(&src, 7)); // MIT only.
+  }
+  {
+    FakeTransport tx; Controller c(1, tx); RampSource src; advanceToArmed(c, tx, Mode::Mit);
+    c.receive(feedback(false, Mode::Mit, 4), 7); assert(c.startLive(&src, 7));
+    for (uint32_t t = 8; t < 300 && c.stage() == Stage::Armed; ++t) { // Status keeps flowing, replies stop.
+      if (t % 20 == 0) c.receive(feedback(true, Mode::Mit, 4), t);
+      c.hostAlive(t); c.tick(t);
+    }
+    assert(std::string(c.reason()) == "live feedback stale" || std::string(c.reason()) == "feedback timeout");
+  }
+  {
+    FakeTransport tx; Controller c(1, tx); Limits l; l.feedbackA = 0.9;
+    assert(c.setLimits(l) && c.limits().feedbackA == 0.9); // Idle: allowed.
+  }
+  std::puts("PASS live: MIT-only start, per-period source with measured dt, own deadline beyond session, heartbeat, envelope/slew/predicted-current trips, stop/fault from source, stale replies, setLimits gating");
+}
+int main() { protocolTests(); splitFeedbackTests(); sessionTests(); safetyTests(); queuedFeedbackTests(); tripDetailTests(); liveTests(); }
 
