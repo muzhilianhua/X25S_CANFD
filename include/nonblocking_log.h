@@ -22,6 +22,7 @@ template <size_t Capacity = 8192> class NonBlockingLog {
   }
 public:
   size_t pending() const { return size_; }
+  static constexpr size_t capacity() { return Capacity; }
   uint32_t dropped() const { return dropped_; }
   bool println(const char *s = "") { return append(s, std::strlen(s), true); }
   bool printf(const char *format, ...) {

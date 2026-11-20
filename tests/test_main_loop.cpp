@@ -27,6 +27,71 @@ void armThroughLoop() {
   can.received.push_back(sample(false,3,millis())); loop(); assert(motor.stage()==vaxor::Stage::WaitRun);
   can.received.push_back(sample(true,4,millis())); loop(); assert(motor.stage()==vaxor::Stage::Armed);
 }
+size_t count(const std::string &s, const char *needle) {
+  size_t n = 0;
+  for (size_t at = s.find(needle); at != std::string::npos; at = s.find(needle, at + 1)) ++n;
+  return n;
+}
+// Everything written since the previous drain, including bytes loop() already pumped.
+std::string drain() {
+  Serial.freeBytes = 1 << 20;
+  while (logOutput.pending()) logOutput.pump(Serial, 1 << 20);
+  std::string out; out.swap(Serial.output);
+  return out;
+}
+void traceTests() {
+  // Disabled by default: a test produces no per-frame lines.
+  reset(); tracing = false; traceOpen = false; armThroughLoop();
+  Serial.send("mit 1 0 0.008 1 0 100\n"); loop();
+  for (unsigned i = 0; i < 10; ++i) { can.received.push_back(sample(false, 4, millis())); loop(); }
+  assert(count(drain(), "\nT,") == 0);
+
+  reset(); tracing = false; traceOpen = false;
+  Serial.send("trace on\n"); loop(); assert(tracing && !traceOpen); // Armed, but no window before a test.
+  armThroughLoop(); drain();
+  for (unsigned i = 0; i < 5; ++i) { can.received.push_back(sample(false, 4, millis())); loop(); }
+  assert(count(drain(), "T,") == 0); // ARMED without a target is not traced.
+
+  Serial.send("mit 1 0 0.008 1 0 100\n"); loop(); assert(traceOpen);
+  unsigned frames = 0;
+  while (motor.testing()) {
+    can.received.push_back(sample(false, 4, millis())); ++frames;
+    if (frames % 4 == 0) { can.received.push_back(sample(true, 4, millis())); ++frames; }
+    loop();
+  }
+  assert(motor.stage() == vaxor::Stage::Stopping && traceOpen);
+  can.received.push_back(sample(true, 3, millis())); ++frames; loop();
+  assert(motor.stage() == vaxor::Stage::Idle && traceOpen); // Tail keeps recording spring-back.
+  const uint32_t idleAt = millis();
+  while (millis() - idleAt < TRACE_TAIL_MS - 5) {
+    if ((millis() - idleAt) % 20 == 0) { can.received.push_back(sample(true, 3, millis())); ++frames; }
+    loop();
+  }
+  assert(traceOpen);
+  while (traceOpen) loop();
+  const std::string out = drain();
+  assert(count(out, "TRACE_BEGIN,") == 1 && count(out, "TRACE_END,") == 1);
+  assert(count(out, "\nT,") == frames && count(out, ",s,") > 0 && count(out, ",r,") > 0);
+  char expected[64];
+  std::snprintf(expected, sizeof(expected), "lines=%u,trace_drop=0,log_drop=0", frames);
+  assert(out.find(expected) != std::string::npos);
+  assert(out.find("T,") > out.find("TRACE_BEGIN") && out.rfind("T,") < out.find("TRACE_END"));
+
+  // trace off closes an open window immediately; overflow is reported, never blocks,
+  // and the headroom keeps TRACE_END itself from being dropped.
+  reset(); tracing = true; traceOpen = false; armThroughLoop(); drain(); Serial.freeBytes = 0;
+  Serial.send("mit 1 0 0.008 1 0 3000\n"); loop(); assert(traceOpen);
+  for (unsigned i = 0; i < 400; ++i) {
+    can.received.push_back(sample(false, 4, millis()));
+    if (i % 20 == 0) can.received.push_back(sample(true, 4, millis()));
+    loop();
+  }
+  assert(motor.testing()); // Host not reading: control continues, log drops are counted.
+  Serial.send("trace off\n"); loop(); assert(!traceOpen && motor.testing());
+  const std::string offOut = drain();
+  assert(count(offOut, "TRACE_END,") == 1 && offOut.find("trace_drop=0,") == std::string::npos);
+  std::puts("PASS trace: off by default, test-only window, every accepted frame, 500 ms tail, close on off, overflow counted");
+}
 int main() {
   setup(); assert(Serial.timeout==0 && canReady);
   reset(); armThroughLoop();
@@ -70,4 +135,5 @@ int main() {
   Serial.freeBytes=64; const size_t pending=logOutput.pending(); loop();
   assert(Serial.writeCalls==1 && pending-logOutput.pending()<=64);
   std::puts("PASS main loop: actual command/RX/safety/log wiring, congested host, 100ms deadline, stop/!, old stop rejection and stale RX timeout");
+  traceTests();
 }

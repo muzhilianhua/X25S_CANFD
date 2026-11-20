@@ -55,6 +55,15 @@ vaxor::Controller motor(config::NODE, transport, makeLimits());
 bool streaming = false;
 vaxor::Stage reportedStage = vaxor::Stage::Idle;
 
+// Per-frame trace: every accepted reply/status frame from target start until
+// TRACE_TAIL_MS after the stop is confirmed (captures release spring-back).
+// Producer-side only: lines are queued; overflow is counted, never blocks control.
+constexpr uint32_t TRACE_TAIL_MS = 500;
+// Trace lines never fill the last 1 KiB, so STAT/TEST/ERR and TRACE_END still fit.
+constexpr size_t TRACE_HEADROOM = 1024;
+bool tracing = false, traceOpen = false;
+uint32_t traceLastActive = 0, traceLines = 0, traceDropped = 0, traceDropBase = 0;
+
 const char *modeName(vaxor::Mode m) {
   switch (m) {
   case vaxor::Mode::Mit: return "mit";
@@ -108,6 +117,35 @@ void printStatus() {
   if (!motor.hasStatus()) logOutput.println("STATUS_UNKNOWN: state/mode/type/fault/Vraw are defaults; no valid status received");
   printFeedback(now);
 }
+void closeTrace(uint32_t now) {
+  logOutput.printf("TRACE_END,%lu,lines=%lu,trace_drop=%lu,log_drop=%lu\n",
+                   static_cast<unsigned long>(now), static_cast<unsigned long>(traceLines),
+                   static_cast<unsigned long>(traceDropped),
+                   static_cast<unsigned long>(logOutput.dropped() - traceDropBase));
+  traceOpen = false;
+}
+void updateTraceWindow(uint32_t now) {
+  const bool active = tracing && (motor.testing() || motor.stage() == vaxor::Stage::Stopping);
+  if (active) {
+    if (!traceOpen) {
+      traceOpen = true; traceLines = traceDropped = 0; traceDropBase = logOutput.dropped();
+      logOutput.printf("TRACE_BEGIN,%lu,%s,anchor_deg=%.6f,fields=rx_ms|src|p_deg|rpm|A\n",
+                       static_cast<unsigned long>(now), modeName(motor.selected()),
+                       vaxor::protocolDegrees(motor.anchor()));
+    }
+    traceLastActive = now;
+  } else if (traceOpen && (!tracing || now - traceLastActive >= TRACE_TAIL_MS)) {
+    closeTrace(now);
+  }
+}
+void traceFrame(const vaxor::Frame &f, uint32_t rxMs) {
+  if (logOutput.pending() > logOutput.capacity() - TRACE_HEADROOM) { ++traceDropped; return; }
+  const bool status = f.id == vaxor::statusId(config::NODE);
+  const auto &v = (status ? motor.statusSample() : motor.replySample()).value;
+  if (logOutput.printf("T,%lu,%c,%.3f,%.1f,%.4f\n", static_cast<unsigned long>(rxMs),
+                       status ? 's' : 'r', vaxor::protocolDegrees(v.position), v.rpm, v.current))
+    ++traceLines;
+}
 // One line per stop: extremes over every accepted frame of the test, plus the
 // exact frame that tripped a current/speed limit (STAT may show a later frame).
 void printTestSummary() {
@@ -149,7 +187,7 @@ void help() {
     "X25S CAN FD / manual V20260204 / MCP2517FD or MCP2518FD REQUIRED\n"
     "MCP2515 is incompatible. Protocol degrees/rpm; shaft reference unconfirmed.\n"
     "Telemetry split-feedback-v1: STAT + independent FB reply/status snapshots\n"
-    "help | status | feedback | diag | stream on|off | stop | ! | clear\n"
+    "help | status | feedback | diag | stream on|off | trace on|off | stop | ! | clear\n"
     "feedback             : latest reply/status values, RX times, ages, counts and raw bytes\n"
     "stream on            : STAT + both FB sources every 100 ms; not a full-frame capture\n"
     "mode mit|pos|speed   : stop + switch; wait IDLE with selected mode\n"
@@ -190,6 +228,13 @@ void command(char *line) {
     else if (!strcmp(arg[1], "off")) streaming = false;
     else { logOutput.println("ERR stream on|off"); return; }
     logOutput.println("OK"); return;
+  }
+  if (is("trace") && n == 2) {
+    if (!strcmp(arg[1], "on")) tracing = true;
+    else if (!strcmp(arg[1], "off")) tracing = false;
+    else { logOutput.println("ERR trace on|off"); return; }
+    logOutput.println(tracing ? "OK trace armed; per-frame T lines during each test + 500 ms tail"
+                              : "OK trace off"); return;
   }
   if ((is("stop") || is("!")) && n == 1) { motor.stop(now); logOutput.println("STOP requested; await state=3"); return; }
   if (is("clear") && n == 1) {
@@ -301,7 +346,10 @@ void loop() {
       }
       f.id = m.id; f.len = m.len; memcpy(f.data, m.data, m.len);
       if (!m.rxTimestampValid) { motor.trip("missing RX timestamp", millis()); ++rejectedRx; continue; }
-      if (motor.receive(f, millis(), m.rxMillis)) ++rxCount; else ++rejectedRx;
+      if (motor.receive(f, millis(), m.rxMillis)) {
+        ++rxCount;
+        if (traceOpen) traceFrame(f, m.rxMillis);
+      } else ++rejectedRx;
     }
   }
   readSerial();
@@ -311,6 +359,7 @@ void loop() {
     reportedStage = motor.stage(); printStatus();
     if (reportedStage == vaxor::Stage::Stopping) printTestSummary();
   }
+  updateTraceWindow(millis());
   static uint32_t lastPrint = 0;
   if (streaming && millis() - lastPrint >= 100) { lastPrint = millis(); printStatus(); }
   logOutput.pump(Serial); // Bounded output only after protection and command handling.

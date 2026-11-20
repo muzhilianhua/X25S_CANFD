@@ -135,6 +135,18 @@ TEST,<毫秒>,<模式>,samples=...,peak_rpm=...,peak_A=...,peak_delta_deg=...,tr
 
 **位置模式阶跃摸底（2026-11-18）：** `pos 360 0 3000` 与 `pos 360 60 3000` 均在约 1937 rpm、0.60 A 时触发保护，说明位置模式是内部固定增益的阶跃响应，速度字段 60 没有起限速作用。按 `pos 10|30|60|90|180 0 2000` 逐级增大，每级记录 `TEST` 行的 `peak_rpm` / `peak_A`，找出接近 450 rpm / 0.5 A 的阶跃量，作为后续是否需要 ESP32 端位置斜坡的依据。
 
+**逐帧高频记录 `trace on|off`（2026-11-18 新增）：** 默认关闭。开启后，每次目标测试开始到停机确认后 500 ms，逐帧输出所有被接纳的 0x705 回复（约 200 Hz）和 0x706 状态（50 Hz）：
+
+```text
+TRACE_BEGIN,<毫秒>,<模式>,anchor_deg=<本次使能起点>,fields=rx_ms|src|p_deg|rpm|A
+T,<硬件接收毫秒>,r|s,<协议角度>,<rpm>,<A>
+TRACE_END,<毫秒>,lines=<输出行数>,trace_drop=<因缓冲接近满而跳过的帧>,log_drop=<窗口内其他日志丢失>
+```
+
+`r` 为回复帧，`s` 为状态帧；位移 = `p_deg − anchor_deg`。trace 行只入队、不阻塞控制循环；缓冲区剩余不足 1 KiB 时跳过 trace 行并计入 `trace_drop`，保证 STAT/TEST/ERR 和 `TRACE_END` 仍能输出。**`trace_drop=0` 才表示该窗口逐帧完整。** 记录期间建议 `stream off`，减少串口负载。提取：`grep '^T,' 日志.txt > trace.csv`。
+
+摩擦分布扫描：`stream off` → `trace on` → `mode speed` → `arm` → `speed 1000 3000`（转子 18000°，输出轴一整圈），再反向 `speed -1000 3000`；电流随 `p_deg` 的变化即摩擦分布（每帧间隔约 5 ms，约 30° 转子 / 0.6° 输出）。
+
 复测时上传正常 `esp32s3` 固件，发送 `stream on`，按原流程逐个模式执行`mode`→等待IDLE→`arm`→等待ARMED→1秒目标，保留停止前后至少1秒日志。重点比较两类帧中的位置、速度与原始字节是否同步变化，以及原`STAT`出现位置回跳时`meas_src`是否切换。仍使用协议单位，不推断减速器轴端换算。
 
 `status_seen=0` 表示从未收到有效的 20 字节状态；这时 `state/type/fault` 等字段仍为程序初值，不能当作电机上报结果。`tx` 是驱动接受入队的次数，`tx_reject` 是驱动拒绝入队的次数；两者都不是实际发送成功或 CAN ACK 计数。`rx_reject=0` 不能排除编号不符，因为正常固件的硬件过滤器仅接收配置节点的回复/状态 ID。
