@@ -36,8 +36,9 @@ constexpr uint32_t MAX_TEST_MS = 3000;
 constexpr double MAX_TARGET_DELTA_DEG = 3600.0; // ~72 deg at output
 // Must cover a full-length speed test: 1000 rpm x 3 s = 18000 deg; +10% margin.
 constexpr double MAX_TRAVEL_DEG = 42000.0;      // ~396 deg at output
-// MIT open-loop current: 25% of continuous; no-load spin-up is caught by the rpm trip.
-constexpr double MAX_FEEDFORWARD_A = 0.30;
+// MIT feedforward cap. Torque/admittance examples need user torque plus friction
+// (~0.13 A) plus cogging (~0.25 A peak) compensation; 0.30 A stalled in cogging wells.
+constexpr double MAX_FEEDFORWARD_A = 0.60;
 // ~83% of continuous stall current (catalog values +/-10%); ~1.15 N*m at output
 // with 55% stall-point gear efficiency. Trip threshold only, not a drive limit.
 constexpr double MAX_FEEDBACK_A = 1.00;
@@ -53,6 +54,11 @@ static_assert(MAX_TRAVEL_DEG >= MAX_COMMAND_RPM * 6.0 * MAX_TEST_MS / 1000.0,
               "travel limit would stop a full-speed, full-length speed test");
 static_assert(MAX_TRAVEL_DEG > MAX_TARGET_DELTA_DEG, "travel must exceed target range");
 constexpr uint32_t SESSION_MS = 10000;
+// Live (continuous on-board control) hard caps; runtime params may only go lower.
+constexpr uint32_t MAX_LIVE_MS = 300000;       // one live run, then automatic stop
+constexpr uint32_t MAX_HOST_TIMEOUT_MS = 2000; // host heartbeat silence before trip
+constexpr double MAX_LIVE_STEP_DEG = 60;       // p_des change per period (2000 rpm x 5 ms)
+static_assert(MAX_LIVE_STEP_DEG >= MAX_COMMAND_RPM * 6.0 * 0.005, "live slew must allow full command speed");
 constexpr uint32_t FEEDBACK_TIMEOUT_MS = 150;
 constexpr uint32_t TRANSITION_TIMEOUT_MS = 600;
 constexpr uint32_t PERIOD_MS = 5; // 200 Hz command, NOT verified closed-loop rate.

@@ -8,6 +8,10 @@ trap 'rm -f "$test_bin"' EXIT
   -I"$project_dir/lib/vaxor/src" "$project_dir/tests/test_vaxor.cpp" -o "$test_bin"
 "$test_bin"
 "${CXX:-c++}" -std=c++17 -Wall -Wextra -Werror -pedantic \
+  -fsanitize=address,undefined -fno-omit-frame-pointer \
+  -I"$project_dir/lib/vaxor/src" "$project_dir/tests/test_apps.cpp" -o "$test_bin"
+"$test_bin"
+"${CXX:-c++}" -std=c++17 -Wall -Wextra -Werror -pedantic \
   -I"$project_dir/include" -I"$project_dir/lib/ACAN2517FD/src" \
   "$project_dir/tests/test_timing.cpp" "$project_dir/lib/ACAN2517FD/src/ACAN2517FDSettings.cpp" -o "$test_bin"
 "$test_bin"
