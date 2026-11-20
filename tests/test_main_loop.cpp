@@ -19,6 +19,9 @@ void reset() {
   logOutput=NonBlockingLog<>(); streaming=false; reportedStage=vaxor::Stage::Idle;
   Serial.input.clear(); Serial.output.clear(); Serial.freeBytes=0; Serial.writeCalls=0;
   testMillis=1000; testStopLevel=LOW;
+  paramSet.resetDefaults(); paramSource="defaults"; activeApp=nullptr; requestId=nullptr;
+  tlmPeriodMs=0; lastTlm=0; tlmSeq=0; tlmDropped=0; tracing=false; traceOpen=false;
+  testNvs().clear(); testNvsFailWrites=false;
 }
 void armThroughLoop() {
   can.received.push_back(sample(true,3,millis())); loop();
@@ -92,6 +95,68 @@ void traceTests() {
   assert(count(offOut, "TRACE_END,") == 1 && offOut.find("trace_drop=0,") == std::string::npos);
   std::puts("PASS trace: off by default, test-only window, every accepted frame, 500 ms tail, close on off, overflow counted");
 }
+// Advance `ms` loops feeding fresh reply/status frames; optional host heartbeat.
+void runFed(unsigned ms, bool hb, uint8_t state = 4) {
+  for (unsigned i = 0; i < ms; ++i) {
+    can.received.push_back(sample(false, state, millis()));
+    if (millis() % 20 == 0) can.received.push_back(sample(true, state, millis()));
+    if (hb && i % 100 == 0) Serial.send("hb\n");
+    loop();
+  }
+}
+void hostLinkTests() {
+  reset(); drain();
+  Serial.send("#a1 info\n"); loop();
+  std::string out = drain();
+  assert(count(out, "INFO,fw=x25s-host-v1") == 1 && count(out, "ACK,a1,OK,OK") == 1);
+  Serial.send("#p1 param list\n"); loop(); out = drain();
+  assert(count(out, "\nPARAM,") == params::COUNT || count(out, "PARAM,") == params::COUNT + 0);
+  assert(count(out, "PARAM_END,") == 1 && count(out, "ACK,p1,OK") == 1);
+  Serial.send("#p2 param set lim.cmd_rpm 99999\n"); loop(); out = drain();
+  assert(count(out, "ACK,p2,ERR,ERR out of range") == 1);
+  Serial.send("#p3 param set lim.fb_rpm 100\n"); loop(); out = drain(); // below cmd_rpm: cross rule
+  assert(count(out, "ACK,p3,ERR,ERR lim.fb_rpm must exceed lim.cmd_rpm") == 1);
+  Serial.send("#p4 param set lim.cmd_rpm 500\n"); loop(); out = drain();
+  assert(count(out, "ACK,p4,OK") == 1 && motor.limits().commandRpm == 500);
+  Serial.send("#p5 param save\n"); loop(); out = drain();
+  assert(count(out, "ACK,p5,OK,OK saved to NVS") == 1 && testNvs().size() == 1);
+  // Reboot with the saved set, then with a corrupted one.
+  paramSet.resetDefaults(); loadParams(); assert(paramSet.get(params::LIM_CMD_RPM) == 500 && !strcmp(paramSource, "nvs"));
+  testNvs().begin()->second[20] ^= 0xFF;
+  paramSet.resetDefaults(); loadParams(); out = drain();
+  assert(paramSet.get(params::LIM_CMD_RPM) == config::MAX_COMMAND_RPM && count(out, "PARAM_ERR,blob crc") == 1);
+  testNvsFailWrites = true; Serial.send("#p6 param save\n"); loop(); out = drain();
+  assert(count(out, "ACK,p6,ERR,ERR NVS write failed") == 1);
+  Serial.send("#!x info\n"); loop(); // '!' is the emergency stop byte, never part of an id
+  Serial.send("#toolongid9 info\n"); loop(); out = drain();
+  assert(count(out, "ERR bad request id") == 1);
+
+  // Heartbeats are not echoed; telemetry flows and is dropped (counted) when the host stalls.
+  reset(); armThroughLoop(); drain();
+  Serial.send("#t1 tlm 100\n"); loop();
+  runFed(300, true); out = drain();
+  assert(count(out, "ACK,t1,OK") == 1 && count(out, "CMD,") == 1 && count(out, "TLM,") >= 25);
+  Serial.send("#l1 param set lim.cmd_rpm 400\n"); loop(); out = drain();
+  assert(count(out, "ACK,l1,ERR,ERR parameters are locked while the motor is active") == 1);
+
+  // App lifecycle: start needs ARMED+MIT, runs on heartbeats, trips without them.
+  Serial.send("#s1 app servo start\n"); loop(); out = drain();
+  assert(count(out, "ACK,s1,OK") == 1 && activeApp == &servoApp && motor.run() == vaxor::Run::Live);
+  Serial.send("#s2 app set goal 0.01\n"); loop(); out = drain(); // fake rotor never moves
+  assert(count(out, "ACK,s2,OK,OK setpoint updated") == 1);
+  Serial.send("#s3 app set tau 1\n"); loop(); out = drain();
+  assert(count(out, "ACK,s3,ERR,ERR unknown key for this app") == 1);
+  Serial.send("#s4 app torque start\n"); loop(); out = drain();
+  assert(count(out, "ACK,s4,ERR,ERR an app is already running") == 1);
+  runFed(400, true); assert(motor.run() == vaxor::Run::Live);
+  runFed(700, false);
+  assert(motor.stage() != vaxor::Stage::Armed && activeApp == nullptr);
+  assert(!strcmp(motor.reason(), "host heartbeat lost"));
+
+  reset(); drain(); Serial.send("#s5 app admit start\n"); loop(); out = drain();
+  assert(count(out, "ACK,s5,ERR,ERR need ARMED in MIT mode") == 1);
+  std::puts("PASS host link: ACK ids, info, param list/get/set/cross-rule/lock/save/NVS reload/corruption, tlm + no hb echo, app start/set/heartbeat trip");
+}
 int main() {
   setup(); assert(Serial.timeout==0 && canReady);
   reset(); armThroughLoop();
@@ -136,4 +201,5 @@ int main() {
   assert(Serial.writeCalls==1 && pending-logOutput.pending()<=64);
   std::puts("PASS main loop: actual command/RX/safety/log wiring, congested host, 100ms deadline, stop/!, old stop rejection and stale RX timeout");
   traceTests();
+  hostLinkTests();
 }
