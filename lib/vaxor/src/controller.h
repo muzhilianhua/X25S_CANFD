@@ -1,5 +1,6 @@
 #pragma once
 #include "protocol.h"
+#include <algorithm>
 
 namespace vaxor {
 struct Limits {
@@ -36,6 +37,17 @@ struct FeedbackSample {
   uint32_t age(uint32_t now) const { return now - rxMs; }
   bool fresh(uint32_t now, uint32_t maxAge) const { return seen && age(now) <= maxAge; }
 };
+// Per-test extremes from every accepted frame; 100 ms STAT snapshots miss step transients.
+struct TestPeaks {
+  double rpm = 0, current = 0, deltaDeg = 0; // Absolute maxima, protocol units.
+  uint32_t samples = 0;
+};
+// Values of the first feedback frame that tripped a current/speed limit.
+struct TripSample {
+  bool valid = false;
+  double rpm = 0, current = 0, deltaDeg = 0;
+  bool isStatus = false;
+};
 class Controller {
 public:
   Controller(uint8_t node, Transport &transport, Limits limits = {})
@@ -56,11 +68,16 @@ public:
     measurement_ = f; lastMeasurement_ = rxMs; haveMeasurement_ = true;
     if (f.isStatus) { status_ = f; lastStatus_ = rxMs; haveStatus_ = true; ++statusSeq_; }
     else ++replySeq_;
+    if (testing_) {
+      peaks_.rpm = std::max(peaks_.rpm, std::abs(f.rpm));
+      peaks_.current = std::max(peaks_.current, std::abs(f.current));
+      if (anchorValid_) peaks_.deltaDeg = std::max(peaks_.deltaDeg, std::abs(deltaDeg(f)));
+      ++peaks_.samples;
+    }
     if (active() && f.isStatus && (f.fault || f.state == 5 || f.motorType != 2))
       trip("motor fault/state/type", now);
     // Check every sample, before another frame can overwrite an excursion.
-    if (active() && (std::abs(f.current) > limits_.feedbackA || std::abs(f.rpm) > limits_.feedbackRpm))
-      trip("feedback current/speed limit", now);
+    if (active()) tripOnFeedbackLimit(f, now);
     if (active() && anchorValid_ && pendingArm_ &&
         std::abs(protocolDegrees(int64_t(f.position) - anchor_)) > limits_.travelDeg)
       trip("travel limit", now);
@@ -79,7 +96,7 @@ public:
   bool arm(uint32_t now) {
     if (stage_ != Stage::Idle || fault_ || !fresh(now) || status_.fault ||
         status_.state != 3 || status_.motorType != 2 || status_.mode != selected_) return false;
-    pendingArm_ = true; anchorValid_ = false; beginWaitStop(now); return true;
+    pendingArm_ = true; anchorValid_ = false; peaks_ = TestPeaks{}; beginWaitStop(now); return true;
   }
   void stop(uint32_t now) { beginStop(now); }
   void trip(const char *why, uint32_t now) {
@@ -90,6 +107,7 @@ public:
     if (stage_ != Stage::Fault || !fresh(now) || status_.fault || status_.state != 3 ||
         status_.motorType != 2) return false;
     fault_ = false; reason_ = "none"; selected_ = status_.mode; stage_ = Stage::Idle;
+    tripSample_ = TripSample{};
     return true;
   }
   bool setTarget(const Target &t, uint32_t durationMs, uint32_t now) {
@@ -101,6 +119,7 @@ public:
         std::abs(t.current) > limits_.feedforwardA || !encodeTarget(node_, t, check)) return false;
     if (selected_ != Mode::Mit && (t.kp != 0 || t.kd != 0 || t.current != 0)) return false;
     target_ = t; testStarted_ = now; testDuration_ = durationMs; testing_ = true;
+    peaks_ = TestPeaks{};
     return true;
   }
   bool targetAtDelta(double deltaDeg, Target &out) const {
@@ -117,9 +136,8 @@ public:
       if (!fresh(now)) { trip("feedback timeout", now); }
       else if (status_.fault || status_.state == 5 || status_.motorType != 2) {
         trip("motor fault/state/type", now);
-      } else if (std::abs(measurement_.current) > limits_.feedbackA ||
-                 std::abs(measurement_.rpm) > limits_.feedbackRpm) {
-        trip("feedback current/speed limit", now);
+      } else if (tripOnFeedbackLimit(measurement_, now)) {
+        // Reason and values recorded by tripOnFeedbackLimit.
       } else if (anchorValid_ && pendingArm_ &&
                  std::abs(protocolDegrees(int64_t(measurement_.position) - anchor_)) > limits_.travelDeg) {
         trip("travel limit", now);
@@ -196,8 +214,24 @@ public:
   const char *reason() const { return reason_; }
   bool testing() const { return testing_; }
   int32_t anchor() const { return anchor_; }
+  const TestPeaks &peaks() const { return peaks_; }
+  const TripSample &tripSample() const { return tripSample_; }
 
 private:
+  double deltaDeg(const Feedback &f) const { return protocolDegrees(int64_t(f.position) - anchor_); }
+  bool tripOnFeedbackLimit(const Feedback &f, uint32_t now) {
+    const bool overCurrent = std::abs(f.current) > limits_.feedbackA;
+    const bool overSpeed = std::abs(f.rpm) > limits_.feedbackRpm;
+    if (!overCurrent && !overSpeed) return false;
+    if (!fault_) {
+      tripSample_.valid = true; tripSample_.rpm = f.rpm; tripSample_.current = f.current;
+      tripSample_.deltaDeg = anchorValid_ ? deltaDeg(f) : 0; tripSample_.isStatus = f.isStatus;
+    }
+    trip(overCurrent && overSpeed ? "feedback current+speed limit"
+         : overCurrent            ? "feedback current limit"
+                                  : "feedback speed limit", now);
+    return true;
+  }
   static bool after(uint32_t sample, uint32_t request) {
     const uint32_t elapsed = sample - request;
     return elapsed != 0 && elapsed < 0x80000000UL; // Strict, wrap-safe; same-ms samples wait.
@@ -230,6 +264,8 @@ private:
   Feedback measurement_{}, status_{};
   FeedbackSample replySample_{}, statusSample_{};
   Target target_{};
+  TestPeaks peaks_{};
+  TripSample tripSample_{};
   bool haveStatus_ = false, haveMeasurement_ = false, pendingArm_ = false;
   bool anchorValid_ = false, fault_ = false, testing_ = false, stopQueued_ = false;
   uint32_t stopAfter_ = 0;

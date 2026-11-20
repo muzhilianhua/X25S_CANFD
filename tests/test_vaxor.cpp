@@ -279,5 +279,51 @@ void queuedFeedbackTests() {
   }
   std::puts("PASS queued feedback: expired RX cannot revive control, pre-request/same-ms stop/seed/run gates, rejected-stop retry and millis rollover");
 }
-int main() { protocolTests(); splitFeedbackTests(); sessionTests(); safetyTests(); queuedFeedbackTests(); }
+Frame withCurrent(Frame f, int16_t counts) { put16(f.data + 8, uint16_t(32768 + counts)); return f; }
+void tripDetailTests() {
+  const int16_t overA = 200; // 200 * 11/4096 = 0.537 A > 0.5 A default limit.
+  {
+    FakeTransport tx; Controller c(1, tx); advanceToArmed(c, tx, Mode::Position);
+    Target t; c.targetAtDelta(1, t); assert(c.setTarget(t, 1000, 8));
+    int32_t p; countsFromDegrees(0.5, p);
+    c.receive(feedback(false, Mode::Position, 4, p, 12), 9);   // peak rpm 12, within limits
+    c.receive(feedback(false, Mode::Position, 4, 0, 31), 10);  // speed only
+    assert(c.stage() == Stage::Stopping && std::string(c.reason()) == "feedback speed limit");
+    assert(c.tripSample().valid && !c.tripSample().isStatus);
+    assert(std::abs(c.tripSample().rpm - 31) < 1e-9 && c.tripSample().current == 0);
+    assert(std::abs(c.peaks().rpm - 31) < 1e-9 && std::abs(c.peaks().deltaDeg - 0.5) < 1e-3);
+    assert(c.peaks().samples == 2);
+    // Later excursions after the first trip neither replace the reason nor the sample.
+    c.receive(withCurrent(feedback(false, Mode::Position, 4, 0, 99), overA), 11);
+    assert(std::string(c.reason()) == "feedback speed limit" && std::abs(c.tripSample().rpm - 31) < 1e-9);
+    assert(c.peaks().samples == 2); // Peaks stop at the end of the test.
+    c.receive(feedback(true, Mode::Position), 12); c.tick(12); assert(c.stage() == Stage::Fault);
+    assert(c.clear(13) && !c.tripSample().valid);
+  }
+  {
+    FakeTransport tx; Controller c(1, tx); advanceToArmed(c, tx, Mode::Mit);
+    c.receive(withCurrent(feedback(true, Mode::Mit, 4), -overA), 10);
+    assert(std::string(c.reason()) == "feedback current limit");
+    assert(c.tripSample().isStatus && c.tripSample().current < -0.5);
+  }
+  {
+    FakeTransport tx; Controller c(1, tx); advanceToArmed(c, tx, Mode::Mit);
+    c.receive(withCurrent(feedback(false, Mode::Mit, 4, 0, -40), overA), 10);
+    assert(std::string(c.reason()) == "feedback current+speed limit");
+  }
+  {
+    FakeTransport tx; Controller c(1, tx); advanceToArmed(c, tx, Mode::Mit);
+    c.tick(200); assert(std::string(c.reason()) == "feedback timeout" && !c.tripSample().valid);
+  }
+  {
+    FakeTransport tx; Controller c(1, tx); advanceToArmed(c, tx, Mode::Speed);
+    Target t; c.targetAtDelta(0, t); t.rpm = 5; assert(c.setTarget(t, 1000, 8));
+    c.receive(feedback(false, Mode::Speed, 4, 0, 6), 9);
+    assert(c.peaks().samples == 1 && c.peaks().rpm == 6);
+    c.stop(10); c.receive(feedback(true, Mode::Speed), 11); c.tick(11); assert(c.stage() == Stage::Idle);
+    c.receive(feedback(true, Mode::Speed), 12); assert(c.arm(13) && c.peaks().samples == 0); // New session resets.
+  }
+  std::puts("PASS trip detail: split current/speed reasons, first tripping frame kept, per-test peaks and resets");
+}
+int main() { protocolTests(); splitFeedbackTests(); sessionTests(); safetyTests(); queuedFeedbackTests(); tripDetailTests(); }
 

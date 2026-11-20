@@ -108,6 +108,17 @@ void printStatus() {
   if (!motor.hasStatus()) logOutput.println("STATUS_UNKNOWN: state/mode/type/fault/Vraw are defaults; no valid status received");
   printFeedback(now);
 }
+// One line per stop: extremes over every accepted frame of the test, plus the
+// exact frame that tripped a current/speed limit (STAT may show a later frame).
+void printTestSummary() {
+  const auto &p = motor.peaks(); const auto &t = motor.tripSample();
+  logOutput.printf("TEST,%lu,%s,samples=%lu,peak_rpm=%.1f,peak_A=%.4f,peak_delta_deg=%.3f,"
+                   "trip=%u,trip_src=%s,trip_rpm=%.1f,trip_A=%.4f,trip_delta_deg=%.3f,reason=%s\n",
+                   static_cast<unsigned long>(millis()), modeName(motor.selected()),
+                   static_cast<unsigned long>(p.samples), p.rpm, p.current, p.deltaDeg,
+                   static_cast<unsigned>(t.valid), t.valid ? (t.isStatus ? "status" : "reply") : "none",
+                   t.rpm, t.current, t.deltaDeg, motor.reason());
+}
 void printDiagnostics() {
   logOutput.printf("CAN init=0x%08lX ready=%u node=%u OSC=%luMHz RX_scope=%s "
                 "SCK=%d MOSI=%d MISO=%d CS=%d INT=%d INT_level=%d bus_rx=%lu\n",
@@ -298,6 +309,7 @@ void loop() {
   motor.tick(millis());
   if (motor.stage() != reportedStage) {
     reportedStage = motor.stage(); printStatus();
+    if (reportedStage == vaxor::Stage::Stopping) printTestSummary();
   }
   static uint32_t lastPrint = 0;
   if (streaming && millis() - lastPrint >= 100) { lastPrint = millis(); printStatus(); }
