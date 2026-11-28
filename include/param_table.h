@@ -9,7 +9,7 @@
 namespace params {
 enum Id : size_t {
   LIM_CMD_RPM, LIM_FB_RPM, LIM_FB_A, LIM_FF_A, LIM_KP, LIM_KD, LIM_TARGET_DEG, LIM_TRAVEL_DEG,
-  LIM_TEST_MS, LIM_SESSION_MS, LIVE_MAX_MS, LIVE_HOST_MS, LIVE_STEP_DEG,
+  LIM_TEST_MS, LIM_SESSION_MS, LIM_SPD_RAMP, LIVE_MAX_MS, LIVE_HOST_MS, LIVE_STEP_DEG, LIVE_PERIOD_MS,
   MOT_RATIO, MOT_KT, MOT_EFF,
   COMP_FRIC_C, COMP_FRIC_B, COMP_FRIC_GAIN, COMP_FRIC_V0, COMP_COG_GAIN,
   COMP_COG9_A, COMP_COG9_PH, COMP_COG10_A, COMP_COG10_PH, COMP_COG19_A, COMP_COG19_PH,
@@ -17,9 +17,10 @@ enum Id : size_t {
   SERVO_KP, SERVO_KD, SERVO_VMAX, SERVO_ACC, SERVO_COMP,
   TORQUE_KD, TORQUE_VMAX_RPM, TORQUE_WINDOW, TORQUE_COMP,
   ADMIT_M, ADMIT_B, ADMIT_K, ADMIT_DEAD, ADMIT_LPF, ADMIT_KP, ADMIT_KD, ADMIT_RANGE, ADMIT_MAXERR, ADMIT_COMP,
+  ADMIT_VMAX_RPM,
   COUNT
 };
-constexpr uint32_t VERSION = 1;
+constexpr uint32_t VERSION = 2; // v2: +lim.spd_ramp, live.period_ms, admit.vmax_rpm
 
 // name, unit, min, max (= hard cap for limits), default, integer
 inline const vaxor::ParamDef TABLE[COUNT] = {
@@ -33,9 +34,11 @@ inline const vaxor::ParamDef TABLE[COUNT] = {
   {"lim.travel_deg", "deg", 1, config::MAX_TRAVEL_DEG, config::MAX_TRAVEL_DEG, false},
   {"lim.test_ms", "ms", 100, config::MAX_TEST_MS, config::MAX_TEST_MS, true},
   {"lim.session_ms", "ms", 1000, config::SESSION_MS, config::SESSION_MS, true},
+  {"lim.spd_ramp", "rpm/s", 0, 50000, 4000, false},
   {"live.max_ms", "ms", 1000, config::MAX_LIVE_MS, 60000, true},
   {"live.host_ms", "ms", 100, config::MAX_HOST_TIMEOUT_MS, 500, true},
   {"live.step_deg", "deg", 0.5, config::MAX_LIVE_STEP_DEG, 40, false},
+  {"live.period_ms", "ms", 1, config::PERIOD_MS, 1, true},
   {"mot.ratio", "", 1, 200, 50, false},
   {"mot.kt", "Nm/A", 0.001, 1, 0.042, false},
   {"mot.eff", "", 0.1, 1, 0.6, false},
@@ -71,6 +74,7 @@ inline const vaxor::ParamDef TABLE[COUNT] = {
   {"admit.range", "deg", 0.5, 180, 30, false},
   {"admit.maxerr", "deg", 0.05, 10, 2, false},
   {"admit.comp", "", 0, 1, 1, true},
+  {"admit.vmax_rpm", "rpm", 10, config::MAX_COMMAND_RPM, 600, false},
 };
 
 // Cross-parameter consistency; nullptr when the whole set is usable.
@@ -98,6 +102,7 @@ inline vaxor::Limits limits(const Set &p) {
   l.periodMs = config::PERIOD_MS;
   l.liveMaxMs = uint32_t(p.get(LIVE_MAX_MS)); l.hostTimeoutMs = uint32_t(p.get(LIVE_HOST_MS));
   l.liveStepDeg = p.get(LIVE_STEP_DEG);
+  l.livePeriodMs = uint32_t(p.get(LIVE_PERIOD_MS)); l.speedRampRpmS = p.get(LIM_SPD_RAMP);
   return l;
 }
 inline vaxor::AppEnv env(const Set &p) {
@@ -121,6 +126,6 @@ inline void configure(const Set &p, vaxor::ServoApp &s, vaxor::TorqueApp &t, vax
   a.cfg.m = p.get(ADMIT_M); a.cfg.b = p.get(ADMIT_B); a.cfg.k = p.get(ADMIT_K);
   a.cfg.deadNm = p.get(ADMIT_DEAD); a.cfg.lpfHz = p.get(ADMIT_LPF); a.cfg.kp = p.get(ADMIT_KP);
   a.cfg.kd = p.get(ADMIT_KD); a.cfg.rangeDeg = p.get(ADMIT_RANGE); a.cfg.maxErrDeg = p.get(ADMIT_MAXERR);
-  a.cfg.comp = p.get(ADMIT_COMP) != 0;
+  a.cfg.comp = p.get(ADMIT_COMP) != 0; a.cfg.vmaxRpm = p.get(ADMIT_VMAX_RPM);
 }
 } // namespace params

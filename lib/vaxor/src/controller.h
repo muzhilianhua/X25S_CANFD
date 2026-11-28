@@ -12,6 +12,15 @@ struct Limits {
   // and a model-predicted MIT current ceiling as a fraction of feedbackA.
   uint32_t liveMaxMs = 60000, hostTimeoutMs = 500;
   double liveStepDeg = 40, livePredictedFrac = 0.85;
+  // Apps saturate to this fraction of the predicted ceiling instead of tripping.
+  double liveBudgetFrac = 0.8;
+  // MIT target period during live runs. The drive holds p_des between updates, so
+  // its current saw-tooths with peak-to-peak Kp*speed*period (bench 2026-11-27:
+  // 0.94 A at 250 rpm, 5 ms); a shorter period shrinks it proportionally.
+  uint32_t livePeriodMs = 5;
+  // Speed-mode tests ramp the target at this rate (rpm/s); 0 = step. A 0->1000 rpm
+  // step drew 1.1-1.8 A from the drive's own speed loop in 4 of 13 bench runs.
+  double speedRampRpmS = 0;
 };
 // MIT current model verified on the bench (manual V20260204 gain scaling).
 inline double mitKpAmpsPerRad(double kp) { return kp / 0.001115; }
@@ -20,6 +29,16 @@ constexpr double RPM_TO_RADS = 3.14159265358979323846 / 30.0;
 inline double predictedMitCurrent(const Target &t, const Feedback &m) {
   const double perr = protocolDegrees(int64_t(t.position) - m.position) * 3.14159265358979323846 / 180.0;
   return mitKpAmpsPerRad(t.kp) * perr + mitKdAmpsPerRadS(t.kd) * (t.rpm - m.rpm) * RPM_TO_RADS + t.current;
+}
+// Live prediction of the current right after the drive applies the target, i.e. the
+// PEAK of the per-period saw-tooth. The reply position is `horizonMs` old by then
+// (feedback age), so it is advanced at the filtered speed; the damping term uses that
+// filtered speed too. Using the raw sample compared a target already one period ahead
+// with a stale position and cogging-noisy speed (over-predicted 0.3-0.5 A, 2026-11-25).
+inline double predictedLiveCurrent(const Target &t, const Feedback &m, double rpmFilt, double horizonMs) {
+  const double ahead = protocolDegrees(m.position) + rpmFilt * 0.006 * horizonMs;
+  const double perr = (protocolDegrees(t.position) - ahead) * 3.14159265358979323846 / 180.0;
+  return mitKpAmpsPerRad(t.kp) * perr + mitKdAmpsPerRadS(t.kd) * (t.rpm - rpmFilt) * RPM_TO_RADS + t.current;
 }
 class Transport {
 public:
@@ -69,6 +88,10 @@ struct LiveContext {
   int32_t anchor;
   uint32_t now, dtMs, elapsedMs;
   const Target &previous;
+  double rpmFilt;    // low-passed reply speed (cogging ripple removed), rotor rpm
+  double horizonMs;  // age of the reply when this target is applied
+  double budgetA;    // apps saturate predicted current to this instead of tripping
+  double predict(const Target &t) const { return predictedLiveCurrent(t, reply.value, rpmFilt, horizonMs); }
 };
 enum class LiveStep { Send, Stop, Fault };
 class TargetSource {
@@ -97,7 +120,12 @@ public:
     ++sample.count; sample.seen = true;
     measurement_ = f; lastMeasurement_ = rxMs; haveMeasurement_ = true;
     if (f.isStatus) { status_ = f; lastStatus_ = rxMs; haveStatus_ = true; ++statusSeq_; }
-    else ++replySeq_;
+    else {
+      // Time-based low-pass (~20 ms) so the filter is the same at 200 Hz or 1 kHz replies.
+      const double dt = replySeq_ ? double(rxMs - lastReplyRx_) : RPM_TAU_MS;
+      rpmFilt_ += dt / (RPM_TAU_MS + dt) * (f.rpm - rpmFilt_);
+      ++replySeq_; lastReplyRx_ = rxMs;
+    }
     if (run_ != Run::None) {
       peaks_.rpm = std::max(peaks_.rpm, std::abs(f.rpm));
       peaks_.current = std::max(peaks_.current, std::abs(f.current));
@@ -147,6 +175,8 @@ public:
         durationMs < 100 || durationMs > limits_.maxTestMs || !validTarget(t)) return false;
     target_ = t; testStarted_ = now; testDuration_ = durationMs; run_ = Run::Test;
     peaks_ = TestPeaks{};
+    finalRpm_ = t.rpm;
+    if (selected_ == Mode::Speed && limits_.speedRampRpmS > 0) target_.rpm = 0; // ramp from rest
     return true;
   }
   // Common envelope for one-shot tests and live targets.
@@ -164,7 +194,7 @@ public:
     if (!source || stage_ != Stage::Armed || run_ != Run::None || selected_ != Mode::Mit ||
         !fresh(now) || !anchorValid_ || !replySample_.fresh(now, limits_.feedbackMs)) return false;
     source_ = source; run_ = Run::Live; liveStart_ = lastHost_ = lastLiveSend_ = now;
-    peaks_ = TestPeaks{};
+    peaks_ = TestPeaks{}; rpmFilt_ = replySample_.value.rpm; overBudget_ = 0; lastPredicted_ = 0;
     return true;
   }
   void hostAlive(uint32_t now) { lastHost_ = now; }
@@ -252,8 +282,14 @@ public:
     if (stage_ == Stage::Armed) {
       if (status_.state != 4 || status_.mode != selected_) { trip("unexpected state/mode", now); return; }
     }
-    if (now - lastTx_ >= limits_.periodMs) {
-      if (stage_ == Stage::Armed && run_ == Run::Live && !nextLiveTarget(now)) return;
+    const bool live = stage_ == Stage::Armed && run_ == Run::Live;
+    if (now - lastTx_ >= (live ? limits_.livePeriodMs : limits_.periodMs)) {
+      if (live && !nextLiveTarget(now)) return;
+      if (run_ == Run::Test && selected_ == Mode::Speed && limits_.speedRampRpmS > 0) {
+        const double step = limits_.speedRampRpmS * double(now - lastTx_) / 1000.0;
+        const double d = finalRpm_ - target_.rpm;
+        target_.rpm = std::abs(d) <= step ? finalRpm_ : target_.rpm + (d > 0 ? step : -step);
+      }
       if (!sendTarget()) { trip("target TX rejected", now); return; }
       lastTx_ = now;
     }
@@ -271,6 +307,8 @@ public:
   bool testing() const { return run_ != Run::None; }
   Run run() const { return run_; }
   const Target &target() const { return target_; }
+  double rpmFiltered() const { return rpmFilt_; }
+  double lastPredicted() const { return lastPredicted_; } // live only
   int32_t anchor() const { return anchor_; }
   const TestPeaks &peaks() const { return peaks_; }
   const TripSample &tripSample() const { return tripSample_; }
@@ -301,7 +339,10 @@ private:
   // Ask the live source for this period's target and apply the live-only envelope.
   bool nextLiveTarget(uint32_t now) {
     if (!replySample_.fresh(now, limits_.feedbackMs)) { trip("live feedback stale", now); return false; }
-    const LiveContext ctx{replySample_, status_, anchor_, now, now - lastLiveSend_, now - liveStart_, target_};
+    const double horizon = double(now - replySample_.rxMs);
+    const double ceiling = limits_.livePredictedFrac * limits_.feedbackA;
+    const LiveContext ctx{replySample_, status_, anchor_, now, now - lastLiveSend_, now - liveStart_, target_,
+                          rpmFilt_, horizon, limits_.liveBudgetFrac * ceiling};
     Target t = target_;
     const LiveStep step = source_->next(ctx, t);
     if (step == LiveStep::Stop) { beginStop(now); return false; }
@@ -310,9 +351,12 @@ private:
     if (std::abs(protocolDegrees(int64_t(t.position) - target_.position)) > limits_.liveStepDeg) {
       trip("live target step too large", now); return false;
     }
-    if (std::abs(predictedMitCurrent(t, replySample_.value)) > limits_.livePredictedFrac * limits_.feedbackA) {
-      trip("live predicted current too high", now); return false;
-    }
+    lastPredicted_ = ctx.predict(t);
+    // ~6 ms of consecutive excess (at least 2 periods): one cogging-noise sample is not
+    // an overload; the measured-current trip (feedbackA) still acts on every frame.
+    const uint32_t needed = std::max<uint32_t>(2, (6 + limits_.livePeriodMs - 1) / limits_.livePeriodMs);
+    overBudget_ = std::abs(lastPredicted_) > ceiling ? overBudget_ + 1 : 0;
+    if (overBudget_ >= needed) { trip("live predicted current too high", now); return false; }
     target_ = t; lastLiveSend_ = now;
     return true;
   }
@@ -346,7 +390,10 @@ private:
   bool anchorValid_ = false, fault_ = false, stopQueued_ = false;
   Run run_ = Run::None;
   TargetSource *source_ = nullptr;
-  uint32_t liveStart_ = 0, lastHost_ = 0, lastLiveSend_ = 0;
+  uint32_t liveStart_ = 0, lastHost_ = 0, lastLiveSend_ = 0, overBudget_ = 0;
+  double rpmFilt_ = 0, lastPredicted_ = 0, finalRpm_ = 0;
+  uint32_t lastReplyRx_ = 0;
+  static constexpr double RPM_TAU_MS = 15;
   uint32_t stopAfter_ = 0;
   int32_t anchor_ = 0;
   uint32_t lastStatus_ = 0, lastMeasurement_ = 0, statusSeq_ = 0, replySeq_ = 0;

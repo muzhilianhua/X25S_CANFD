@@ -13,6 +13,7 @@ enum AppFlag : uint32_t {
   APP_GOAL_CLIPPED = 1u << 1, // setpoint clamped to the allowed range
   APP_WINDOW = 1u << 2,       // torque/admittance hit its position window
   APP_SPEED_CLIPPED = 1u << 3,
+  APP_CURRENT_SAT = 1u << 4,  // predicted current held at the budget (target pulled back)
 };
 struct AppEnv {
   double ratio = 50, kt = 0.042, eff = 0.6; // N*m/A rotor, gearbox efficiency
@@ -25,6 +26,23 @@ inline int32_t countsFromRotorDeg(double deg) {
   int32_t c = 0;
   countsFromDegrees(deg, c);
   return c;
+}
+// Keep the predicted MIT current within ctx.budgetA instead of letting the
+// controller trip: with kp > 0 the target position is pulled back toward the rotor,
+// otherwise the feedforward is reduced. Returns true when it had to act.
+inline bool saturateToBudget(Target &t, const LiveContext &ctx) {
+  const double i = ctx.predict(t);
+  if (std::abs(i) <= ctx.budgetA) return false;
+  const double excess = i - (i > 0 ? ctx.budgetA : -ctx.budgetA);
+  const double ampsPerDeg = mitKpAmpsPerRad(t.kp) * PI_D / 180.0;
+  if (ampsPerDeg > 1e-9) {
+    int32_t back = 0;
+    countsFromDegrees(excess / ampsPerDeg, back);
+    t.position -= back;
+  } else {
+    t.current -= excess;
+  }
+  return true;
 }
 inline double clampDt(uint32_t dtMs) {
   const double dt = dtMs / 1000.0;
@@ -50,8 +68,9 @@ protected:
 };
 
 // Position servo: trapezoidal profile (vmax, acc) feeding MIT p_des + v_des.
-// Defaults stay below ~80 rpm rotor: faster profiles stall in the 9x cogging wells and
-// the MIT spring current then exceeds the live predicted-current ceiling.
+// When the rotor stalls in a cogging well the target is held at the current
+// budget and the profile is re-synced to it, so the move slows down instead of
+// tripping; it resumes once the rotor catches up.
 struct ServoConfig { double kp = 0.008, kd = 1, vmaxDps = 10, accDps2 = 100; bool comp = true; };
 class ServoApp : public App {
 public:
@@ -88,14 +107,21 @@ public:
     out.position = ctx.anchor + countsFromRotorDeg(x_ * env_.ratio);
     out.rpm = v_ * env_.ratio / 6.0;
     out.kp = cfg.kp; out.kd = cfg.kd;
-    flags_ &= ~uint32_t(APP_FF_CLIPPED);
+    flags_ &= ~uint32_t(APP_FF_CLIPPED | APP_CURRENT_SAT);
     if (cfg.comp) {
       const Feedback &m = ctx.reply.value;
       bool clip = false;
       out.current = clampAbs(frictionAmps(env_.comp, out.rpm, env_.comp.fricGain) +
-                                 coggingAmps(env_.comp, protocolDegrees(m.position), m.rpm),
+                                 coggingAmps(env_.comp, protocolDegrees(m.position), ctx.rpmFilt),
                              env_.ffCapA, clip);
       if (clip) flags_ |= APP_FF_CLIPPED;
+    }
+    if (saturateToBudget(out, ctx)) {
+      flags_ |= APP_CURRENT_SAT;
+      // Re-sync the profile to the held target so it neither runs away nor jumps.
+      x_ = protocolDegrees(int64_t(out.position) - ctx.anchor) / env_.ratio;
+      const double vRotorDps = ctx.rpmFilt * 6.0;
+      v_ = std::abs(vRotorDps / env_.ratio) < std::abs(v_) ? vRotorDps / env_.ratio : v_;
     }
     tauEst_ = ctx.reply.value.current * env_.nmPerAmp();
     return LiveStep::Send;
@@ -107,6 +133,13 @@ private:
 
 // Torque control: kp = 0, p_des pinned to the anchor, small kd damping,
 // ff = commanded torque + friction + cogging compensation.
+// Friction compensation is NOT a function of the raw measured speed: its slope at
+// standstill (~0.004 A/rpm) exceeded the kd damping 11x and, with 5-10 ms of
+// feedback delay, made the rotor buzz in place (bench log 2026-11-25). Coulomb
+// friction follows the filtered speed only once it is clearly moving, and the
+// command direction when stationary (breakaway assist).
+// The speed limit is soft on the filtered speed: torque fades from 80% to 100% of
+// vmaxRpm, and only 120% trips (single cogging spikes reached 616 rpm at ~300 mean).
 struct TorqueConfig { double kd = 0.3, vmaxRpm = 600, windowDeg = 30; bool comp = true; };
 class TorqueApp : public App {
 public:
@@ -120,24 +153,40 @@ public:
     if (tau_ != value) flags_ |= APP_GOAL_CLIPPED;
     return true;
   }
+  // Coulomb + viscous friction to compensate, sign chosen without raw-speed feedback.
+  static double frictionAssist(const CompParams &c, double rpmFilt, double command) {
+    const double moving = 2 * c.fricV0;
+    double dir = 0;
+    if (std::abs(rpmFilt) > moving) dir = rpmFilt > 0 ? 1 : -1;
+    else if (std::abs(command) > 1e-6) dir = command > 0 ? 1 : -1;
+    return c.fricGain * (dir * c.fricC + c.fricB * rpmFilt / 1000.0);
+  }
   LiveStep next(const LiveContext &ctx, Target &out) override {
     const Feedback &m = ctx.reply.value;
     const double xOut = protocolDegrees(int64_t(m.position) - ctx.anchor) / env_.ratio;
-    if (std::abs(m.rpm) > cfg.vmaxRpm) return fail("torque app speed limit");
+    const double speed = std::abs(ctx.rpmFilt);
+    if (speed > 1.2 * cfg.vmaxRpm) return fail("torque app speed limit");
     if (std::abs(xOut) > 1.2 * cfg.windowDeg) return fail("torque app window exceeded");
     double user = tau_ / env_.nmPerAmp();
-    flags_ &= ~uint32_t(APP_WINDOW | APP_FF_CLIPPED);
+    flags_ &= ~uint32_t(APP_WINDOW | APP_FF_CLIPPED | APP_SPEED_CLIPPED | APP_CURRENT_SAT);
     if (std::abs(xOut) > cfg.windowDeg && user * xOut > 0) { user = 0; flags_ |= APP_WINDOW; }
+    // Soft speed limit: fade the drive torque (not braking) between 80% and 100% of vmax.
+    if (user * ctx.rpmFilt > 0 && speed > 0.8 * cfg.vmaxRpm) {
+      const double keep = std::max(0.0, 1.0 - (speed - 0.8 * cfg.vmaxRpm) / (0.2 * cfg.vmaxRpm));
+      user *= keep;
+      flags_ |= APP_SPEED_CLIPPED;
+    }
     double ff = user;
-    if (cfg.comp)
-      ff += frictionAmps(env_.comp, m.rpm, env_.comp.fricGain) +
-            coggingAmps(env_.comp, protocolDegrees(m.position), m.rpm);
+    if (cfg.comp && (std::abs(user) > 1e-6 || speed > 2 * env_.comp.fricV0))
+      ff += frictionAssist(env_.comp, ctx.rpmFilt, user) +
+            coggingAmps(env_.comp, protocolDegrees(m.position), ctx.rpmFilt);
     bool clip = false;
     out = Target{};
     out.position = ctx.anchor; // kp = 0: keeps the travel/target envelope satisfied
     out.kd = cfg.kd;
     out.current = clampAbs(ff, env_.ffCapA, clip);
     if (clip) flags_ |= APP_FF_CLIPPED;
+    if (saturateToBudget(out, ctx)) flags_ |= APP_CURRENT_SAT;
     tauEst_ = user * env_.nmPerAmp();
     return LiveStep::Send;
   }
@@ -156,6 +205,9 @@ struct AdmitConfig {
   double kp = 0.004, kd = 1;               // inner MIT tracking
   double rangeDeg = 30, maxErrDeg = 2;     // output deg
   bool comp = true;
+  // Rotor speed cap of the virtual model: a hard push otherwise drove it to
+  // 600-1160 rpm, where the per-period current saw-tooth alone exceeds 1 A.
+  double vmaxRpm = 600;
 };
 class AdmittanceApp : public App {
 public:
@@ -171,30 +223,28 @@ public:
     return true;
   }
   // Rotor-side external torque from the measured current (positive = pushes +).
-  static double externalRotorNm(const AppEnv &env, const Feedback &m) {
-    const double model = frictionAmps(env.comp, m.rpm, 1.0) +
-                         coggingAmps(env.comp, protocolDegrees(m.position), m.rpm);
+  static double externalRotorNm(const AppEnv &env, const Feedback &m, double rpmFilt) {
+    const double model = frictionAmps(env.comp, rpmFilt, 1.0) +
+                         coggingAmps(env.comp, protocolDegrees(m.position), rpmFilt);
     return env.kt * (model - m.current);
   }
   LiveStep next(const LiveContext &ctx, Target &out) override {
     if (cfg.k <= 0 || cfg.m <= 0) return fail("admittance needs M>0 and K>0");
     const Feedback &m = ctx.reply.value;
     const double dt = clampDt(ctx.dtMs);
-    const double tau = externalRotorNm(env_, m) * env_.ratio * env_.eff;
+    const double tau = externalRotorNm(env_, m, ctx.rpmFilt) * env_.ratio * env_.eff;
     const double alpha = dt / (dt + 1.0 / (2 * PI_D * cfg.lpfHz));
     tauF_ += alpha * (tau - tauF_);
     const double mag = std::abs(tauF_) - cfg.deadNm;
     const double drive = mag > 0 ? (tauF_ > 0 ? mag : -mag) : 0;
     // Semi-implicit Euler on M*a + B*v + K*(x - x0) = drive.
     v_ += (drive - cfg.b * v_ - cfg.k * (x_ - x0_)) / cfg.m * dt;
-    const double vCap = env_.cmdRpm * RPM_TO_RADS / env_.ratio;
-    flags_ &= ~uint32_t(APP_SPEED_CLIPPED | APP_WINDOW | APP_FF_CLIPPED);
+    const double vCap = std::min(env_.cmdRpm, cfg.vmaxRpm) * RPM_TO_RADS / env_.ratio;
+    flags_ &= ~uint32_t(APP_SPEED_CLIPPED | APP_WINDOW | APP_FF_CLIPPED | APP_CURRENT_SAT);
     if (std::abs(v_) > vCap) { v_ = v_ > 0 ? vCap : -vCap; flags_ |= APP_SPEED_CLIPPED; }
     x_ += v_ * dt;
     const double range = cfg.rangeDeg * PI_D / 180.0;
     if (std::abs(x_) > range) { x_ = x_ > 0 ? range : -range; v_ = 0; flags_ |= APP_WINDOW; }
-    const double xMeas = protocolDegrees(int64_t(m.position) - ctx.anchor) / env_.ratio * PI_D / 180.0;
-    if (std::abs(x_ - xMeas) > cfg.maxErrDeg * PI_D / 180.0) return fail("admittance tracking error");
     out = Target{};
     out.position = ctx.anchor + countsFromRotorDeg(x_ * 180.0 / PI_D * env_.ratio);
     out.rpm = v_ * env_.ratio / RPM_TO_RADS;
@@ -202,10 +252,21 @@ public:
     if (cfg.comp) {
       bool clip = false;
       out.current = clampAbs(frictionAmps(env_.comp, out.rpm, env_.comp.fricGain) +
-                                 coggingAmps(env_.comp, protocolDegrees(m.position), m.rpm),
+                                 coggingAmps(env_.comp, protocolDegrees(m.position), ctx.rpmFilt),
                              env_.ffCapA, clip);
       if (clip) flags_ |= APP_FF_CLIPPED;
     }
+    // A push beyond the current budget makes the model give way (yield at constant
+    // maximum torque) instead of tripping: re-sync the virtual state to the held target.
+    // Yielding also means not damping the push: track the rotor's own speed.
+    if (std::abs(ctx.predict(out)) > ctx.budgetA) out.rpm = ctx.rpmFilt;
+    if (saturateToBudget(out, ctx)) {
+      flags_ |= APP_CURRENT_SAT;
+      x_ = protocolDegrees(int64_t(out.position) - ctx.anchor) / env_.ratio * PI_D / 180.0;
+      v_ = ctx.rpmFilt * RPM_TO_RADS / env_.ratio;
+    }
+    const double xMeas = protocolDegrees(int64_t(m.position) - ctx.anchor) / env_.ratio * PI_D / 180.0;
+    if (std::abs(x_ - xMeas) > cfg.maxErrDeg * PI_D / 180.0) return fail("admittance tracking error");
     tauEst_ = tauF_;
     return LiveStep::Send;
   }

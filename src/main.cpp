@@ -317,7 +317,9 @@ void emitTelemetry(uint32_t now) {
                   : ss.seen ? ss.value : motor.measurement();
   const vaxor::Target &t = motor.target();
   const bool armed = motor.stage() == vaxor::Stage::Armed;
-  const double ipred = armed && motor.selected() == vaxor::Mode::Mit ? vaxor::predictedMitCurrent(t, r) : 0;
+  // Live runs report the controller's own (extrapolated, filtered) prediction.
+  const double ipred = motor.run() == vaxor::Run::Live ? motor.lastPredicted()
+                       : armed && motor.selected() == vaxor::Mode::Mit ? vaxor::predictedMitCurrent(t, r) : 0;
   const vaxor::AppEnv env = params::env(paramSet);
   const double tau = activeApp ? activeApp->tauEst() : r.current * env.nmPerAmp();
   const uint32_t flags = (motor.stage() == vaxor::Stage::Fault ? 1u : 0u) |

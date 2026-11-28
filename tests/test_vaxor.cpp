@@ -1,3 +1,4 @@
+#include <apps.h>
 #include <controller.h>
 #include <cassert>
 #include <cstdio>
@@ -394,7 +395,31 @@ void liveTests() {
     FakeTransport tx; l.liveStepDeg = 2; Controller c(1, tx, l); advanceToArmed(c, tx, Mode::Mit);
     c.receive(feedback(false, Mode::Mit, 4), 7); assert(c.startLive(&s, 7)); runLive(c, 8, 50);
     assert(std::string(c.reason()) == "live target step too large"); }
-  { RampSource s; s.step = 20000; s.kp = 0.008; expectTrip(s, "live predicted current too high"); } // 3.4 deg * 0.125 A
+  { // 3.4 deg/period ramp against a rotor that never moves: one period over the
+    // ceiling is tolerated, the second consecutive one trips.
+    Limits l; l.targetDeg = 100; RampSource src; src.step = 20000; src.kp = 0.008;
+    FakeTransport tx; Controller c(1, tx, l); advanceToArmed(c, tx, Mode::Mit);
+    c.receive(feedback(false, Mode::Mit, 4), 7); assert(c.startLive(&src, 7));
+    runLive(c, 8, 100);
+    if (std::string(c.reason()) != "live predicted current too high" || src.calls != 2) std::printf("got %s calls %u\n", c.reason(), src.calls);
+    assert(std::string(c.reason()) == "live predicted current too high" && src.calls == 2); }
+  { // A single over-ceiling period (cogging-noise spike) does not trip.
+    struct Spike : RampSource {
+      LiveStep next(const LiveContext &ctx, Target &out) override {
+        RampSource::next(ctx, out); out.position = ctx.anchor + (calls == 3 ? 40000 : 0); out.kp = 0.008;
+        return LiveStep::Send;
+      }
+    } src;
+    Limits l; l.targetDeg = 100; FakeTransport tx; Controller c(1, tx, l); advanceToArmed(c, tx, Mode::Mit);
+    c.receive(feedback(false, Mode::Mit, 4), 7); assert(c.startLive(&src, 7));
+    runLive(c, 8, 100);
+    assert(c.stage() == Stage::Armed && src.calls > 10); }
+  { // Prediction advances the stale reply at the filtered speed: a rotor tracking a
+    // 300 rpm ramp is not mistaken for a one-period tracking error.
+    Target t; t.position = 0; t.rpm = 300; t.kp = 0.008;
+    Feedback m; m.position = -countsFromRotorDeg(300 * 0.006 * 7.5); m.rpm = 300;
+    assert(std::abs(predictedLiveCurrent(t, m, 300, 7.5)) < 1e-3);
+    assert(std::abs(predictedMitCurrent(t, m)) > 0.25); }
   { RampSource s; s.mode = LiveStep::Fault; expectTrip(s, "ramp fault"); }
   {
     FakeTransport tx; Controller c(1, tx); RampSource src; src.mode = LiveStep::Stop; advanceToArmed(c, tx, Mode::Mit);
