@@ -66,11 +66,15 @@ int main(int argc, char **argv) {
     for (ssize_t i = 0; i < got; ++i) Serial.input.push_back(buf[i]);
 
     // Firmware CAN TX -> model; model feedback -> firmware CAN RX.
+    // The drive replies with its state just before the new target takes effect.
     bool reply = false;
+    vaxor::Frame replyFrame;
     for (; seen < can.sent.size(); ++seen) {
       vaxor::Frame f; f.id = uint16_t(can.sent[seen].frame.id); f.len = can.sent[seen].frame.len;
       memcpy(f.data, can.sent[seen].frame.data, f.len);
-      if (!model.control(f, config::NODE) && model.decodeTarget(f, config::NODE)) reply = true;
+      if (model.control(f, config::NODE)) continue;
+      const vaxor::Frame before = model.feedback(config::NODE, false);
+      if (model.decodeTarget(f, config::NODE)) { reply = true; replyFrame = before; }
     }
     can.sent.clear(); seen = 0;
     char c;
@@ -88,7 +92,7 @@ int main(int argc, char **argv) {
     const double fade = travel >= HAND_TRAVEL_OUT_DEG ? 0.0 : 1.0 - travel / HAND_TRAVEL_OUT_DEG;
     model.extNm = pushNm * fade / (RATIO * EFF);
     for (int k = 0; k < 10; ++k) model.step(1e-4);
-    if (reply) can.received.push_back(toMessage(model.feedback(config::NODE, false), millis()));
+    if (reply) can.received.push_back(toMessage(replyFrame, millis()));
     if (millis() % 20 == 0) can.received.push_back(toMessage(model.feedback(config::NODE, true), millis()));
 
     Serial.freeBytes = 4096; // USB full-speed CDC budget per millisecond, generous
