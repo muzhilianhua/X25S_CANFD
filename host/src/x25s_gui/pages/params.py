@@ -21,8 +21,9 @@ LABELS = {
     "lim.cmd_rpm": "目标转速上限（转子）", "lim.fb_rpm": "反馈转速保护阈值", "lim.fb_a": "反馈电流保护阈值",
     "lim.ff_a": "前馈电流上限", "lim.kp": "Kp 上限", "lim.kd": "Kd 上限",
     "lim.target_deg": "目标相对使能起点范围（转子）", "lim.travel_deg": "行程保护（转子）",
-    "lim.test_ms": "单次测试最长时间", "lim.session_ms": "单次使能有效期",
+    "lim.test_ms": "单次测试最长时间", "lim.session_ms": "单次使能有效期", "lim.spd_ramp": "速度测试加速度（转子，0=阶跃）",
     "live.max_ms": "样例单次最长运行时间", "live.host_ms": "上位机心跳超时", "live.step_deg": "每周期目标最大变化（转子）",
+    "live.period_ms": "样例目标发送周期",
     "mot.ratio": "减速比", "mot.kt": "扭矩常数（转子）", "mot.eff": "减速器效率（力矩换算）",
     "comp.fric_c": "库仑摩擦电流", "comp.fric_b": "粘滞摩擦（每千转）", "comp.fric_gain": "摩擦补偿增益",
     "comp.fric_v0": "摩擦 tanh 过渡转速", "comp.cog_gain": "齿槽补偿增益",
@@ -35,6 +36,7 @@ LABELS = {
     "admit.m": "虚拟惯量 M（输出）", "admit.b": "虚拟阻尼 B", "admit.k": "虚拟刚度 K", "admit.dead": "外力矩死区",
     "admit.lpf_hz": "外力矩低通", "admit.kp": "内环 Kp", "admit.kd": "内环 Kd", "admit.range": "运动范围（输出）",
     "admit.maxerr": "跟踪误差保护（输出）", "admit.comp": "叠加摩擦/齿槽补偿",
+    "admit.vmax_rpm": "虚拟速度上限（转子）",
 }
 INFO_FIELDS = [("fw", "固件"), ("node", "节点"), ("osc", "晶振 MHz"), ("params", "参数来源"),
                ("type", "电机型号码"), ("cal", "编码器校准状态"), ("mode", "电机当前模式")]

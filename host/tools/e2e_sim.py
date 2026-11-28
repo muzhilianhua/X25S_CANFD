@@ -111,7 +111,7 @@ def main() -> int:
     for k, v in results.items():
         print(f"{k}: {v}")
     pushed = float(results.get("admit_pushed_out_deg", 0))
-    ok = (results.get("params_loaded", 0) == 48 and 9.5 < float(results.get("servo_out_deg", 0)) < 10.5
+    ok = (results.get("params_loaded", 0) == 51 and 9.5 < float(results.get("servo_out_deg", 0)) < 10.5
           and float(results.get("torque_out_deg", 0)) > 1 and pushed > 2
           and abs(float(results.get("admit_released_out_deg", 99))) < 0.5 * pushed
           and results.get("admit_live") is True

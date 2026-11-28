@@ -16,15 +16,18 @@ APP_PARAMS = {
     "servo": ["servo.kp", "servo.kd", "servo.vmax", "servo.acc", "servo.comp"],
     "torque": ["torque.kd", "torque.vmax_rpm", "torque.window", "torque.comp"],
     "admit": ["admit.m", "admit.b", "admit.k", "admit.dead", "admit.lpf_hz", "admit.kp", "admit.kd",
-              "admit.range", "admit.maxerr", "admit.comp"],
+              "admit.range", "admit.maxerr", "admit.comp", "admit.vmax_rpm"],
 }
 DESCRIPTIONS = {
     "servo": "梯形速度规划生成目标位置与目标转速，经 MIT（Kp/Kd + 摩擦/齿槽前馈）跟踪。"
-             "目标为输出端角度，相对本次使能起点。模型中超过约 10°/s（输出）会在齿槽处卡顿并触发电流预测保护。",
+             "目标为输出端角度，相对本次使能起点。转子在齿槽处卡顿时，目标被限制在电流预算内并暂停推进（显示“电流饱和”），"
+             "跟上后继续，不再停机。",
     "torque": "Kp=0、目标位置固定在起点，前馈 = 指令力矩 + 摩擦/齿槽补偿，Kd 提供阻尼。"
-              "超出位置窗口时撤去指令力矩；超过转速保护直接停机。",
+              "静止时按指令方向加起步补偿；转速超过上限的 80% 后逐步减小力矩，120% 才停机；"
+              "到达位置窗口后向外的力矩被撤除，需施加反向力矩才能回来。",
     "admit": "用电流与摩擦/齿槽模型之差估算外力矩（无力传感器），驱动虚拟 M/B/K 模型，"
-             "其位置由 MIT 内环跟踪。用手推动输出轴即可看到柔顺跟随，松手后回到平衡点。",
+             "其位置由 MIT 内环跟踪。用手推动输出轴即可看到柔顺跟随，松手后回到平衡点；"
+             "推力超过电流预算时以恒定最大力矩让位（显示“电流饱和”），不再停机。",
 }
 
 
@@ -182,6 +185,8 @@ class AppTab(QWidget):
             self.live.setText(f"未运行（{t.stage_name}）")
             return
         flags = "、".join(t.app_flags) or "无"
+        if "位置窗口" in t.app_flags and self.app == "torque":
+            flags += "（已到达位置窗口：向外的力矩已撤除，请减小或施加反向力矩）"
         self.live.setText(
             f"运行中｜输出 {t.output_deg(self.state.ratio):+.3f}°｜目标 {t.target_output_deg(self.state.ratio):+.3f}°｜"
             f"力矩 {t.tau:+.3f} N·m｜电流 {t.current:+.3f} A（预测 {t.predicted:+.3f}）｜标志：{flags}")
@@ -262,7 +267,7 @@ class TorqueTab(AppTab):
 
     def _update_cap(self) -> None:
         cap = self.state.value("lim.ff_a", 0.5) * self.state.nm_per_amp
-        self.cap.setText(f"上限约 ±{cap:.2f} N·m（= 前馈上限 × Kt × 减速比 × 效率，含补偿量）；静摩擦约 0.14 N·m 以下推不动")
+        self.cap.setText(f"上限约 ±{cap:.2f} N·m（= 前馈上限 × Kt × 减速比 × 效率，含补偿量）；实机约 0.2 N·m 起转")
 
     def on_started(self) -> None:
         self.tau.setValue(0)
@@ -275,7 +280,7 @@ class AdmitTab(AppTab):
         self.x0, slider = slider_pair(-30, 30, 2, "° 输出")
         self.setpoint_box.addRow("平衡位置", self.x0)
         self.setpoint_box.addRow("", slider)
-        hint = QLabel("提示：先用小 K、大 B 试推；推力超过约 0.5 N·m 时松手回弹可能触发电流预测保护。")
+        hint = QLabel("提示：先用小 K、大 B 试推；推力超过电流预算（约 0.7 A，输出端约 0.85 N·m）时电机会让位而不是停机。")
         hint.setWordWrap(True)
         hint.setObjectName("muted")
         self.setpoint_box.addRow("", hint)
