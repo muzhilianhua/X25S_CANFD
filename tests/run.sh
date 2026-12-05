@@ -16,6 +16,15 @@ trap 'rm -f "$test_bin"' EXIT
   "$project_dir/tests/test_timing.cpp" "$project_dir/lib/ACAN2517FD/src/ACAN2517FDSettings.cpp" -o "$test_bin"
 "$test_bin"
 
+# The real firmware against the 16-20mm protocol, limits and param defaults.
+"${CXX:-c++}" -std=c++17 -Wall -Wextra -Werror -pedantic \
+  -fsanitize=address,undefined -fno-omit-frame-pointer \
+  -DARDUINO_USB_CDC_ON_BOOT=1 -DVAXOR_FAMILY_1620=1 \
+  -I"$project_dir/tests/stubs" -I"$project_dir/include" \
+  -I"$project_dir/lib/vaxor/src" -I"$project_dir/lib/ACAN2517FD/src" \
+  "$project_dir/tests/test_main_loop.cpp" "$project_dir/lib/ACAN2517FD/src/ACAN2517FDSettings.cpp" -o "$test_bin"
+echo "== main loop, 16-20mm build =="
+"$test_bin"
 for source in test_rx_timing test_log test_main_loop; do
   "${CXX:-c++}" -std=c++17 -Wall -Wextra -Werror -pedantic \
     -fsanitize=address,undefined -fno-omit-frame-pointer \

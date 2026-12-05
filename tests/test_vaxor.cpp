@@ -13,15 +13,20 @@ struct FakeTransport : Transport {
   bool accept = true;
   bool send(const Frame &f) override { frames.push_back(f); return accept; }
 };
+// Family and calibration byte of the simulated drive; family tests switch them.
+Family testFamily = Family::Vaxor2530;
+uint8_t testCalibration = 0;
 Frame feedback(bool status, Mode mode = Mode::Mit, uint8_t state = 3,
                int32_t pos = 0, double rpm = 0, uint32_t fault = 0, uint8_t node = 1) {
-  Frame f; f.id = status ? statusId(node) : replyId(node); f.len = status ? 20 : 12;
-  put16(f.data, commandId(node)); put32(f.data + 2, uint32_t(int64_t(pos) + 0x80000000LL));
+  const Family fam = testFamily;
+  Frame f; f.id = status ? statusId(node, fam) : replyId(node, fam); f.len = status ? 20 : 12;
+  put16(f.data, commandId(node, fam)); put32(f.data + 2, uint32_t(int64_t(pos) + 0x80000000LL));
   put16(f.data + 6, uint16_t(std::llround(rpm * 10) + 32768));
   put16(f.data + 8, 32768);
   if (status) {
     put16(f.data + 10, 0x8078); put32(f.data + 12, fault);
-    f.data[16] = state; f.data[18] = uint8_t(mode); f.data[19] = 2;
+    f.data[16] = state; f.data[17] = testCalibration; f.data[18] = uint8_t(mode);
+    f.data[19] = expectedMotorType(fam);
   }
   return f;
 }
@@ -445,5 +450,55 @@ void liveTests() {
   }
   std::puts("PASS live: MIT-only start, per-period source with measured dt, own deadline beyond session, heartbeat, envelope/slew/predicted-current trips, stop/fault from source, stale replies, setLimits gating");
 }
-int main() { protocolTests(); splitFeedbackTests(); sessionTests(); safetyTests(); queuedFeedbackTests(); tripDetailTests(); liveTests(); }
+// 16-20mm driver manual: same payloads, fixed IDs, status Data19 = 0, calibration gate.
+void family1620Tests() {
+  const Family F = Family::Vaxor1620;
+  assert(commandId(1, F) == 0x702 && controlId(1, F) == 0x701 && replyId(1, F) == 0x500 && statusId(1, F) == 0x501);
+  assert(commandId(1) == 0x505 && expectedMotorType(F) == 0 && expectedMotorType(Family::Vaxor2530) == 2);
+  Frame f; Target t;
+  // Manual section 3.1 / 4 examples, byte for byte.
+  t.position = 65537; t.kp = 0.002; t.kd = 0.4;
+  const uint8_t position[] = {0x01,0x00,0x01,0x80,0x00,0x80,0xC8,0x00,0x28,0x00,0x00,0x80};
+  assert(encodeTarget(1, t, f, F) && f.id == 0x702 && f.len == 12 && std::equal(f.data, f.data + 12, position));
+  t = Target{}; t.position = 65537; t.current = 200.0 * 11 / 4096;
+  const uint8_t current[] = {0x01,0x00,0x01,0x80,0x00,0x80,0x00,0x00,0x00,0x00,0xC8,0x80};
+  assert(encodeTarget(1, t, f, F) && std::equal(f.data, f.data + 12, current));
+  t = Target{}; t.position = 0x10000001; t.rpm = 2000;
+  const uint8_t speed[] = {0x01,0x00,0x00,0x90,0x20,0xCE,0x00,0x00,0x00,0x00,0x00,0x80};
+  assert(encodeTarget(1, t, f, F) && std::equal(f.data, f.data + 12, speed));
+  const uint8_t run[] = {1,0,0,0,0,0,0,0}, stopSpeed[] = {0,0,1,0,0,0,0,0}, stopPos[] = {0,0,2,0,0,0,0,0};
+  assert(encodeControl(1, Mode::Mit, true, f, F) && f.id == 0x701 && f.len == 8 && std::equal(f.data, f.data + 8, run));
+  assert(encodeControl(1, Mode::Speed, false, f, F) && std::equal(f.data, f.data + 8, stopSpeed));
+  assert(encodeControl(1, Mode::Position, false, f, F) && std::equal(f.data, f.data + 8, stopPos));
+  // Replies echo 0x02 0x07; a 25-30mm frame is not accepted as 16-20mm and vice versa.
+  testFamily = F;
+  Feedback d; f = feedback(false, Mode::Mit, 3, -1234, 12.5);
+  assert(f.id == 0x500 && f.data[0] == 0x02 && f.data[1] == 0x07);
+  assert(decode(1, f, d, F) && d.position == -1234 && d.rpm == 12.5 && !d.isStatus);
+  assert(!decode(1, f, d, Family::Vaxor2530));
+  f = feedback(true); assert(f.id == 0x501 && f.data[19] == 0 && decode(1, f, d, F) && d.isStatus);
+  testFamily = Family::Vaxor2530; assert(!decode(1, feedback(false), d, F)); testFamily = F;
+  { // Full arm handshake with motor type 0, only 0x701/0x702 on the bus.
+    FakeTransport tx; Controller c(1, tx, Limits{}, F);
+    advanceToArmed(c, tx, Mode::Mit);
+    for (const auto &frame : tx.frames) assert(frame.id == 0x701 || frame.id == 0x702);
+    // A status claiming the 25-30mm motor type is a mismatch: stop.
+    Frame wrong = feedback(true, Mode::Mit, 4); wrong.data[19] = 2;
+    c.receive(wrong, 10); assert(c.stage() == Stage::Stopping && std::string(c.reason()) == "motor fault/state/type");
+  }
+  for (const uint8_t cal : {0, 1, 2, 3}) { // calibrating (1) or failed (3) blocks enable
+    testCalibration = cal;
+    FakeTransport tx; Controller c(1, tx, Limits{}, F);
+    c.receive(feedback(true), 0);
+    assert(c.arm(1) == (cal == 0 || cal == 2));
+  }
+  { // The 25-30mm family keeps its previous behaviour (no calibration gate).
+    testFamily = Family::Vaxor2530; testCalibration = 3;
+    FakeTransport tx; Controller c(1, tx);
+    c.receive(feedback(true), 0); assert(c.arm(1));
+  }
+  testFamily = Family::Vaxor2530; testCalibration = 0;
+  std::puts("PASS 16-20mm family: manual vectors, fixed IDs, 0x02 0x07 echo, type 0, cross-family rejection, calibration gate");
+}
+int main() { protocolTests(); splitFeedbackTests(); sessionTests(); safetyTests(); queuedFeedbackTests(); tripDetailTests(); liveTests(); family1620Tests(); }
 

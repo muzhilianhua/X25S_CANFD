@@ -219,7 +219,7 @@ void applyParams() {
 }
 void loadParams() {
   Preferences prefs;
-  if (!prefs.begin("x25s", true)) { paramSource = "defaults"; return; }
+  if (!prefs.begin(config::NVS_NAMESPACE, true)) { paramSource = "defaults"; return; }
   uint8_t blob[params::Set::BLOB_SIZE];
   const size_t len = prefs.getBytesLength("p");
   if (len == 0) paramSource = "defaults";
@@ -236,7 +236,7 @@ bool saveParams() {
   uint8_t blob[params::Set::BLOB_SIZE];
   const size_t n = paramSet.serialize(blob, sizeof(blob));
   Preferences prefs;
-  if (!n || !prefs.begin("x25s", false)) return false;
+  if (!n || !prefs.begin(config::NVS_NAMESPACE, false)) return false;
   const bool ok = prefs.putBytes("p", blob, n) == n;
   prefs.end();
   if (ok) paramSource = "nvs";
@@ -334,8 +334,9 @@ void emitTelemetry(uint32_t now) {
                    static_cast<unsigned long>(tlmDropped));
 }
 void printInfo() {
-  logOutput.printf("INFO,fw=x25s-host-v1,node=%u,osc=%lu,params=%s,param_count=%u,type=%u,cal=%u,mode=%u\n",
-                   config::NODE, static_cast<unsigned long>(config::OSCILLATOR_MHZ), paramSource,
+  logOutput.printf("INFO,fw=x25s-host-v1,motor=%s,family=%s,node=%u,osc=%lu,params=%s,param_count=%u,type=%u,cal=%u,mode=%u\n",
+                   config::MOTOR_NAME, vaxor::familyName(vaxor::FAMILY), config::NODE,
+                   static_cast<unsigned long>(config::OSCILLATOR_MHZ), paramSource,
                    static_cast<unsigned>(paramSet.size()), motor.status().motorType, motor.status().calibration,
                    static_cast<unsigned>(motor.status().mode));
 }
@@ -508,8 +509,9 @@ void setup() {
   const uint32_t error = can.begin(settings, [] { can.isr(); }, filters);
   canInitError = error;
   canReady = error == 0;
-  logOutput.printf("CAN init=0x%08lX node=%u OSC=%luMHz arbitration=%lu data=%lu sample=%lu%%/%lu%%\n",
-    static_cast<unsigned long>(error), config::NODE, static_cast<unsigned long>(config::OSCILLATOR_MHZ),
+  logOutput.printf("CAN init=0x%08lX family=%s node=%u OSC=%luMHz arbitration=%lu data=%lu sample=%lu%%/%lu%%\n",
+    static_cast<unsigned long>(error), vaxor::familyName(vaxor::FAMILY), config::NODE,
+    static_cast<unsigned long>(config::OSCILLATOR_MHZ),
     static_cast<unsigned long>(settings.actualArbitrationBitRate()),
     static_cast<unsigned long>(settings.actualDataBitRate()),
     static_cast<unsigned long>(settings.arbitrationSamplePointFromBitStart()),

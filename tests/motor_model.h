@@ -54,7 +54,7 @@ struct MotorModel {
     put16(f.data + 8, static_cast<uint16_t>(std::llround(amps * 4096 / 11) + 32768));
     if (status) {
       put16(f.data + 10, 0x0078);
-      f.data[16] = state; f.data[17] = 0; f.data[18] = mode; f.data[19] = 2;
+      f.data[16] = state; f.data[17] = 0; f.data[18] = mode; f.data[19] = expectedMotorType();
     }
     return f;
   }

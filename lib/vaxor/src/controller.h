@@ -103,14 +103,15 @@ public:
 };
 class Controller {
 public:
-  Controller(uint8_t node, Transport &transport, Limits limits = {})
-      : node_(node), tx_(transport), limits_(limits) {}
+  Controller(uint8_t node, Transport &transport, Limits limits = {}, Family family = FAMILY)
+      : node_(node), tx_(transport), limits_(limits), family_(family) {}
+  Family family() const { return family_; }
 
   // Two-argument form is for directly delivered samples / host tests only.
   bool receive(const Frame &frame, uint32_t now) { return receive(frame, now, now); }
   bool receive(const Frame &frame, uint32_t now, uint32_t rxMs) {
     Feedback f;
-    if (!decode(node_, frame, f)) return false;
+    if (!decode(node_, frame, f, family_)) return false;
     if (now - rxMs > limits_.feedbackMs) {
       if (active()) trip("feedback timeout", now);
       return false; // Old queue entries cannot refresh state or acknowledge requests.
@@ -132,7 +133,7 @@ public:
       if (anchorValid_) peaks_.deltaDeg = std::max(peaks_.deltaDeg, std::abs(deltaDeg(f)));
       ++peaks_.samples;
     }
-    if (active() && f.isStatus && (f.fault || f.state == 5 || f.motorType != 2))
+    if (active() && f.isStatus && (f.fault || f.state == 5 || !typeOk(f)))
       trip("motor fault/state/type", now);
     // Check every sample, before another frame can overwrite an excursion.
     if (active()) tripOnFeedbackLimit(f, now);
@@ -148,12 +149,13 @@ public:
   }
   bool mode(Mode m, uint32_t now) {
     if (stage_ != Stage::Idle || fault_ || !validMode(m) || !fresh(now) ||
-        status_.fault || status_.motorType != 2) return false;
+        status_.fault || !typeOk(status_) || !calibrationOk(status_)) return false;
     selected_ = m; pendingArm_ = false; beginWaitStop(now); return true;
   }
   bool arm(uint32_t now) {
     if (stage_ != Stage::Idle || fault_ || !fresh(now) || status_.fault ||
-        status_.state != 3 || status_.motorType != 2 || status_.mode != selected_) return false;
+        status_.state != 3 || !typeOk(status_) || !calibrationOk(status_) ||
+        status_.mode != selected_) return false;
     pendingArm_ = true; anchorValid_ = false; peaks_ = TestPeaks{}; beginWaitStop(now); return true;
   }
   void stop(uint32_t now) { beginStop(now); }
@@ -163,7 +165,7 @@ public:
   }
   bool clear(uint32_t now) {
     if (stage_ != Stage::Fault || !fresh(now) || status_.fault || status_.state != 3 ||
-        status_.motorType != 2) return false;
+        !typeOk(status_)) return false;
     fault_ = false; reason_ = "none"; selected_ = status_.mode; stage_ = Stage::Idle;
     tripSample_ = TripSample{};
     return true;
@@ -186,7 +188,7 @@ public:
         std::abs(protocolDegrees(int64_t(t.position) - anchor_)) > limits_.targetDeg ||
         std::abs(t.rpm) > limits_.commandRpm || t.kp < 0 || t.kp > limits_.kp ||
         t.kd < 0 || t.kd > limits_.kd || std::abs(t.current) > limits_.feedforwardA ||
-        !encodeTarget(node_, t, check)) return false;
+        !encodeTarget(node_, t, check, family_)) return false;
     return selected_ == Mode::Mit || (t.kp == 0 && t.kd == 0 && t.current == 0);
   }
   // Continuous MIT control from `source` until stop, fault, heartbeat loss or liveMaxMs.
@@ -216,7 +218,7 @@ public:
   void checkSafety(uint32_t now) {
     if (active()) {
       if (!fresh(now)) { trip("feedback timeout", now); }
-      else if (status_.fault || status_.state == 5 || status_.motorType != 2) {
+      else if (status_.fault || status_.state == 5 || !typeOk(status_)) {
         trip("motor fault/state/type", now);
       } else if (tripOnFeedbackLimit(measurement_, now)) {
         // Reason and values recorded by tripOnFeedbackLimit.
@@ -361,10 +363,10 @@ private:
     return true;
   }
   bool sendControl(bool run) {
-    Frame f; return encodeControl(node_, selected_, run, f) && tx_.send(f);
+    Frame f; return encodeControl(node_, selected_, run, f, family_) && tx_.send(f);
   }
   bool sendTarget() {
-    Frame f; return encodeTarget(node_, target_, f) && tx_.send(f);
+    Frame f; return encodeTarget(node_, target_, f, family_) && tx_.send(f);
   }
   void beginWaitStop(uint32_t now) {
     baselineStatus_ = statusSeq_; entered_ = lastTx_ = now; stage_ = Stage::WaitStop;
@@ -376,9 +378,16 @@ private:
     // Best effort; repeat until a newer stopped status confirms it.
     stopAfter_ = now; stopQueued_ = sendControl(false);
   }
+  bool typeOk(const Feedback &s) const { return s.motorType == expectedMotorType(family_); }
+  // 16-20mm drives need an encoder calibration before they can run; never enable
+  // while one is running (1) or failed (3). 25-30mm drives ship calibrated.
+  bool calibrationOk(const Feedback &s) const {
+    return family_ != Family::Vaxor1620 || (s.calibration != 1 && s.calibration != 3);
+  }
   uint8_t node_;
   Transport &tx_;
   Limits limits_;
+  Family family_;
   Stage stage_ = Stage::Idle;
   Mode selected_ = Mode::Mit;
   Feedback measurement_{}, status_{};

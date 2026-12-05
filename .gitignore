@@ -6,3 +6,5 @@ host/.venv/
 host/.pytest_cache/
 *.egg-info/
 tools/sim/x25s-sim
+outputs/
+tools/sim/x20-sim

@@ -19,8 +19,37 @@ constexpr int CLOCK_MEASURE_PIN = 4;
 // Optional normally-closed stop switch to GND: LOW = closed/ready,
 // HIGH = switch open or wire broken => inhibit/stop. -1 disables this input.
 constexpr int STOP_NC_PIN = -1;
-constexpr uint8_t NODE = 1;  // Manufacturer range 1..60; NOT a Damiao CAN ID.
+// 25-30mm: manufacturer range 1..60, NOT a Damiao CAN ID. 16-20mm: fixed IDs, unused.
+constexpr uint8_t NODE = 1;
 constexpr uint32_t OSCILLATOR_MHZ = 20; // User-confirmed MCP2518FD module, 20 MHz crystal.
+#ifdef VAXOR_FAMILY_1620
+// ---- VAXOR 16-20mm, drive-integrated (env esp32s3-x20) ----
+// PLACEHOLDERS: the 16-20mm driver manual gives only the protocol and 10-18 V
+// supply, not the motor. Every value below is a deliberately conservative guess,
+// to be replaced from the 20mm motor datasheet (pole pairs, ratio, rated/stall
+// current, Kt, rated speed). Rotor-side protocol units, as for the X25S.
+constexpr const char *MOTOR_NAME = "x20";
+constexpr const char *NVS_NAMESPACE = "x20"; // never load X25S-tuned params
+constexpr double MAX_COMMAND_RPM = 1000.0;
+constexpr double MAX_FEEDBACK_RPM = 1500.0;
+constexpr uint32_t MAX_TEST_MS = 3000;
+constexpr double MAX_TARGET_DELTA_DEG = 3600.0; // 10 rotor turns
+constexpr double MAX_TRAVEL_DEG = 20000.0;      // covers 1000 rpm x 3 s = 18000 deg
+constexpr double MAX_FEEDFORWARD_A = 0.30;
+constexpr double MAX_FEEDBACK_A = 0.50;
+constexpr double MAX_KP = 0.008; // Manual's recommended starting value (same drive law).
+constexpr double MAX_KD = 1.0;
+constexpr double RATED_RPM = 3000.0;        // protocol speed field limit; datasheet TBD
+constexpr double CONTINUOUS_STALL_A = 0.60; // PLACEHOLDER until the datasheet
+// Runtime parameter defaults. Ratio/Kt are placeholders; the friction and cogging
+// models are zero until this motor is characterized on the bench.
+constexpr double MOTOR_RATIO = 50, MOTOR_KT = 0.042, MOTOR_EFF = 0.6;
+constexpr double COMP_FRIC_C = 0, COMP_FRIC_B = 0;
+constexpr double COMP_COG_A[3] = {0, 0, 0};
+#else
+// ---- VAXOR X25S-UZ50 (25-30mm family) ----
+constexpr const char *MOTOR_NAME = "x25s";
+constexpr const char *NVS_NAMESPACE = "x25s";
 // Bench limits, in MANUAL PROTOCOL units = rotor side. 2026-11-18 hand test:
 // ~45 deg at output -> ~2288 protocol deg (~50.8:1), consistent with UZ50 = 50:1.
 // Output-side equivalents below assume 50:1.
@@ -46,6 +75,11 @@ constexpr double MAX_KP = 0.008; // Manufacturer's recommended starting value.
 constexpr double MAX_KD = 1.0;   // Manufacturer's recommended starting value.
 
 constexpr double RATED_RPM = 3000.0, CONTINUOUS_STALL_A = 1.2;
+// Bench-fitted on 2026-11-20 (rotor side, see README cogging report).
+constexpr double MOTOR_RATIO = 50, MOTOR_KT = 0.042, MOTOR_EFF = 0.6;
+constexpr double COMP_FRIC_C = 0.11, COMP_FRIC_B = 0.126;
+constexpr double COMP_COG_A[3] = {0.1778, 0.0545, 0.0149};
+#endif
 static_assert(MAX_FEEDBACK_RPM > MAX_COMMAND_RPM && MAX_FEEDBACK_RPM <= RATED_RPM,
               "feedback rpm trip must sit between command limit and rated speed");
 static_assert(MAX_FEEDBACK_A > MAX_FEEDFORWARD_A && MAX_FEEDBACK_A < CONTINUOUS_STALL_A,

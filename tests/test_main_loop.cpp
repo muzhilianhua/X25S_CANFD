@@ -10,7 +10,7 @@ CANFDMessage sample(bool status, uint8_t state, uint32_t at) {
   vaxor::put16(m.data,vaxor::commandId(config::NODE));
   vaxor::put32(m.data+2,0x80000000);
   vaxor::put16(m.data+6,0x8000); vaxor::put16(m.data+8,0x8000);
-  if(status) { m.data[16]=state; m.data[19]=2; }
+  if(status) { m.data[16]=state; m.data[19]=vaxor::expectedMotorType(); }
   return m;
 }
 void reset() {
