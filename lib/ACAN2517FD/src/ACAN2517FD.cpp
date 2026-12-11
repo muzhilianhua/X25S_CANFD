@@ -522,6 +522,7 @@ uint32_t ACAN2517FD::begin (const ACAN2517FDSettings & inSettings,
   // If you begin() multiple times without constructor,
   // mHardwareTxFIFOFull = true will block the transmitter.
     mHardwareTxFIFOFull = false ;
+    mRxInterruptEnabled = true ; // begin() re-enables the RX interrupt in the controller
     mHardwareReceiveBufferOverflowCount = 0 ;
   }
 //---
@@ -561,13 +562,6 @@ bool ACAN2517FD::end (void) {
     assertCS () ;
       mSPI.transfer16 (0x00) ; // Reset instruction: 0x0000
     deassertCS () ;
-  //--- ESP32: delete associated task
-    #ifdef ARDUINO_ARCH_ESP32
-      if (mESP32TaskHandle != nullptr) {
-        vTaskDelete (mESP32TaskHandle) ;
-        mESP32TaskHandle = nullptr ;
-      }
-    #endif
   //--- Deallocate buffers
     delete [] mCallBackFunctionArray ; mCallBackFunctionArray = nullptr ;
     mDriverReceiveBuffer.initWithSize (0) ;
@@ -577,6 +571,16 @@ bool ACAN2517FD::end (void) {
       taskENABLE_INTERRUPTS () ;
     #else
       interrupts () ;
+    #endif
+  //--- ESP32: delete associated task. Done with interrupts enabled (the scheduler
+  //    call must not run masked) but still under the SPI mutex, so the handler task
+  //    cannot be inside isr_poll_core: it is blocked on its semaphore or the mutex.
+  //    Needed for end() + begin() re-initialisation, which creates a new task.
+    #ifdef ARDUINO_ARCH_ESP32
+      if (mESP32TaskHandle != nullptr) {
+        vTaskDelete (mESP32TaskHandle) ;
+        mESP32TaskHandle = nullptr ;
+      }
     #endif
   mSPI.endTransaction () ;
 //---

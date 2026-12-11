@@ -1,6 +1,7 @@
 #pragma once
 #include "protocol.h"
 #include <algorithm>
+#include <cstdio>
 
 namespace vaxor {
 struct Limits {
@@ -160,13 +161,14 @@ public:
   }
   void stop(uint32_t now) { beginStop(now); }
   void trip(const char *why, uint32_t now) {
-    if (!fault_) { fault_ = true; reason_ = why; }
+    if (!fault_) { fault_ = true; reason_ = cause_ = why; }
     if (stage_ != Stage::Stopping && stage_ != Stage::Fault) beginStop(now);
   }
   bool clear(uint32_t now) {
     if (stage_ != Stage::Fault || !fresh(now) || status_.fault || status_.state != 3 ||
         !typeOk(status_)) return false;
-    fault_ = false; reason_ = "none"; selected_ = status_.mode; stage_ = Stage::Idle;
+    fault_ = false; reason_ = cause_ = "none"; composed_ = false; stopConfirmed_ = true;
+    selected_ = status_.mode; stage_ = Stage::Idle;
     tripSample_ = TripSample{};
     return true;
   }
@@ -241,14 +243,25 @@ public:
   void tick(uint32_t now) {
     checkSafety(now);
     if (stage_ == Stage::Stopping) {
-      if (stopQueued_ && statusSeq_ != baselineStatus_ && after(lastStatus_, stopAfter_) &&
-          fresh(now) && status_.state == 3 && status_.mode == selected_) {
-        stage_ = fault_ ? Stage::Fault : Stage::Idle;
+      if (stopConfirmedNow(now)) {
+        stopConfirmed_ = true; stage_ = fault_ ? Stage::Fault : Stage::Idle;
       } else if (now - entered_ > limits_.transitionMs) {
-        fault_ = true; reason_ = "STOP UNCONFIRMED: remove motor power"; stage_ = Stage::Fault;
-      } else if (now - lastTx_ >= 20) {
-        if (sendControl(false) && !stopQueued_) { stopQueued_ = true; stopAfter_ = now; }
-        lastTx_ = now;
+        if (!fault_) cause_ = "stop request";
+        fault_ = true; stage_ = Stage::Fault;
+        compose("STOP UNCONFIRMED (", "): remove motor power");
+      } else if (now - lastTx_ >= STOP_RESEND_MS) {
+        sendStopBurst(now);
+      }
+      return;
+    }
+    // The drive has no CAN timeout and keeps the last target, so an unconfirmed stop
+    // is never given up: keep sending stop + neutral target until a stopped status
+    // arrives (e.g. after the CAN controller is re-initialised).
+    if (stage_ == Stage::Fault && !stopConfirmed_) {
+      if (stopConfirmedNow(now)) {
+        stopConfirmed_ = true; compose("", " (stop confirmed late)");
+      } else if (now - lastTx_ >= STOP_RESEND_MS) {
+        sendStopBurst(now);
       }
       return;
     }
@@ -305,7 +318,11 @@ public:
   const FeedbackSample &statusSample() const { return statusSample_; }
   bool hasStatus() const { return haveStatus_; }
   uint32_t statusAge(uint32_t now) const { return now - lastStatus_; }
-  const char *reason() const { return reason_; }
+  const char *reason() const { return composed_ ? reasonBuf_ : reason_; }
+  // First trip reason (or "stop request"), never overwritten by the stop outcome.
+  const char *cause() const { return cause_; }
+  // False from a stop request until a newer stopped status (state 3) confirms it.
+  bool stopConfirmed() const { return stopConfirmed_; }
   bool testing() const { return run_ != Run::None; }
   Run run() const { return run_; }
   const Target &target() const { return target_; }
@@ -375,8 +392,34 @@ private:
   void beginStop(uint32_t now) {
     run_ = Run::None; source_ = nullptr; pendingArm_ = false; anchorValid_ = false;
     baselineStatus_ = statusSeq_; entered_ = lastTx_ = now; stage_ = Stage::Stopping;
+    stopConfirmed_ = false;
     // Best effort; repeat until a newer stopped status confirms it.
     stopAfter_ = now; stopQueued_ = sendControl(false);
+    sendNeutral();
+  }
+  bool stopConfirmedNow(uint32_t now) const {
+    return stopQueued_ && statusSeq_ != baselineStatus_ && after(lastStatus_, stopAfter_) &&
+           fresh(now) && status_.state == 3 && status_.mode == selected_;
+  }
+  // Stop first (high-priority TXQ), then a neutral target in case the stop is lost.
+  void sendStopBurst(uint32_t now) {
+    if (sendControl(false) && !stopQueued_) { stopQueued_ = true; stopAfter_ = now; }
+    sendNeutral();
+    lastTx_ = now;
+  }
+  // Zero gains/current/velocity at the last measured position: no torque in MIT and
+  // zero speed in speed mode. Never in position mode, where a stale position would be
+  // a move command with an unconfirmed speed-limit meaning. Rejection is harmless.
+  void sendNeutral() {
+    if (selected_ == Mode::Position) return;
+    target_ = Target{};
+    target_.position = haveMeasurement_ ? measurement_.position : 0;
+    sendTarget();
+  }
+  // reason() = prefix + cause + suffix; STAT is comma-separated, causes contain none.
+  void compose(const char *prefix, const char *suffix) {
+    std::snprintf(reasonBuf_, sizeof(reasonBuf_), "%s%s%s", prefix, cause_, suffix);
+    composed_ = true;
   }
   bool typeOk(const Feedback &s) const { return s.motorType == expectedMotorType(family_); }
   // 16-20mm drives need an encoder calibration before they can run; never enable
@@ -408,6 +451,9 @@ private:
   uint32_t lastStatus_ = 0, lastMeasurement_ = 0, statusSeq_ = 0, replySeq_ = 0;
   uint32_t baselineStatus_ = 0, baselineReply_ = 0, entered_ = 0, lastTx_ = 0;
   uint32_t armedAt_ = 0, testStarted_ = 0, testDuration_ = 0;
-  const char *reason_ = "none";
+  const char *reason_ = "none", *cause_ = "none";
+  bool stopConfirmed_ = true, composed_ = false;
+  char reasonBuf_[112]{};
+  static constexpr uint32_t STOP_RESEND_MS = 20;
 };
 } // namespace vaxor

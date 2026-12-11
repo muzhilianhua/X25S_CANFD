@@ -167,7 +167,8 @@ void safetyTests() {
     t.kp = 0; assert(!c.setTarget(t, 3001, 8));
     c.tick(200); assert(c.stage() == Stage::Stopping);
     assert(std::string(c.reason()) == "feedback timeout");
-    assert(tx.frames.back().len == 8 && tx.frames.back().data[0] == 0);
+    const Frame &stopFrame = tx.frames[tx.frames.size() - 2]; // then the neutral target
+    assert(stopFrame.len == 8 && stopFrame.data[0] == 0 && tx.frames.back().len == 12);
     c.tick(900); assert(c.stage() == Stage::Fault);
     assert(!c.clear(900));
     c.receive(feedback(true), 901); assert(c.clear(901));
@@ -256,7 +257,13 @@ void queuedFeedbackTests() {
     c.tick(200);
     assert(c.stage()==Stage::Stopping && !c.fresh(200));
     assert(c.statusSample().rxMs==6);
-    for(size_t i=before;i<tx.frames.size();++i) assert(tx.frames[i].len==8 && tx.frames[i].data[0]==0);
+    // Only stops and neutral targets (rpm 0, kp=kd=0, zero current) after the trip.
+    for(size_t i=before;i<tx.frames.size();++i) {
+      const Frame &f=tx.frames[i];
+      const bool neutral=f.len==12 && get16(f.data+4)==0x8000 && get16(f.data+6)==0 &&
+                         get16(f.data+8)==0 && get16(f.data+10)==0x8000;
+      assert((f.len==8 && f.data[0]==0) || neutral);
+    }
   }
   for(uint32_t base : {0U,0xFFFFFFF0U}) {
     FakeTransport tx; Controller c(1,tx);
@@ -385,7 +392,8 @@ void liveTests() {
     c.receive(feedback(false, Mode::Mit, 4), 7); assert(c.startLive(&src, 7));
     runLive(c, 8, 400);
     assert(c.stage() == Stage::Stopping && std::string(c.reason()) == "none"); // Normal end.
-    assert(!c.testing() && tx.frames.back().len == 8 && tx.frames.back().data[0] == 0);
+    const Frame &stopFrame = tx.frames[tx.frames.size() - 2]; // then the neutral target
+    assert(!c.testing() && stopFrame.len == 8 && stopFrame.data[0] == 0 && tx.frames.back().len == 12);
   }
   const auto expectTrip = [](RampSource src, const char *why) {
     FakeTransport tx; Controller c(1, tx); advanceToArmed(c, tx, Mode::Mit);
@@ -452,6 +460,92 @@ void liveTests() {
 }
 // X20 drive-integrated (16-20mm family): manual payloads, node-derived IDs and
 // status Data19 = 6 as measured on the bench 2026-12-05, calibration gate.
+// Bench 2026-12-05: the CAN controller silently stopped sending; the drive (no CAN
+// timeout) kept the last torque target. Stops are never given up while unconfirmed.
+bool isStop(const Frame &f) { return f.len == 8 && f.data[0] == 0; }
+bool isNeutral(const Frame &f) {
+  static const uint8_t zero[6] = {0x00, 0x80, 0, 0, 0, 0};
+  return f.len == 12 && f.data[4] == zero[0] && f.data[5] == zero[1] && f.data[6] == 0 &&
+         f.data[7] == 0 && f.data[8] == 0 && f.data[9] == 0 && f.data[10] == 0 && f.data[11] == 0x80;
+}
+size_t countIf(const std::vector<Frame> &v, bool (*pred)(const Frame &)) {
+  return size_t(std::count_if(v.begin(), v.end(), pred));
+}
+void stopFallbackTests() {
+  {
+    // Trip: stop first, then a neutral MIT target (no torque) in the same tick.
+    FakeTransport tx; Controller c(1, tx); advanceToArmed(c, tx, Mode::Mit);
+    tx.frames.clear(); c.trip("target TX rejected", 10);
+    assert(tx.frames.size() == 2 && isStop(tx.frames[0]) && isNeutral(tx.frames[1]));
+    assert(!c.stopConfirmed() && std::string(c.cause()) == "target TX rejected");
+    // Lost bus: nothing confirms. Resend every 20 ms while STOPPING ...
+    for (uint32_t t = 11; t <= 610; ++t) c.tick(t);
+    assert(c.stage() == Stage::Stopping);
+    c.tick(611); assert(c.stage() == Stage::Fault);
+    assert(std::string(c.reason()) == "STOP UNCONFIRMED (target TX rejected): remove motor power");
+    assert(std::string(c.cause()) == "target TX rejected" && !c.stopConfirmed());
+    // ... and keep going in FAULT instead of falling silent.
+    const size_t stops = countIf(tx.frames, isStop), neutral = countIf(tx.frames, isNeutral);
+    assert(stops >= 30 && neutral >= 30);
+    for (uint32_t t = 612; t <= 2000; ++t) c.tick(t);
+    assert(countIf(tx.frames, isStop) - stops >= 69 && countIf(tx.frames, isNeutral) - neutral >= 69);
+    assert(!c.clear(2000)); // Drive still unknown: cannot clear.
+    // Bus back (controller re-initialised): a newer stopped status ends the resend.
+    c.receive(feedback(true, Mode::Mit, 3), 2001); c.tick(2001);
+    assert(c.stage() == Stage::Fault && c.stopConfirmed());
+    assert(std::string(c.reason()) == "target TX rejected (stop confirmed late)");
+    const size_t total = tx.frames.size();
+    for (uint32_t t = 2002; t <= 2100; ++t) { c.receive(feedback(true, Mode::Mit, 3), t); c.tick(t); }
+    assert(tx.frames.size() == total);
+    assert(c.clear(2100) && std::string(c.reason()) == "none" && std::string(c.cause()) == "none");
+  }
+  {
+    // A drive still reporting RUNNING never confirms; the fallback continues.
+    FakeTransport tx; Controller c(1, tx); advanceToArmed(c, tx, Mode::Mit);
+    c.trip("host heartbeat lost", 10);
+    for (uint32_t t = 11; t <= 1500; ++t) { c.receive(feedback(true, Mode::Mit, 4), t); c.tick(t); }
+    assert(c.stage() == Stage::Fault && !c.stopConfirmed());
+    const size_t before = countIf(tx.frames, isStop);
+    for (uint32_t t = 1501; t <= 1600; ++t) { c.receive(feedback(true, Mode::Mit, 4), t); c.tick(t); }
+    assert(countIf(tx.frames, isStop) - before == 5);
+    // A manual stop restarts the timed STOPPING window and still confirms.
+    c.stop(1601); assert(c.stage() == Stage::Stopping);
+    c.receive(feedback(true, Mode::Mit, 3), 1602); c.tick(1602);
+    assert(c.stage() == Stage::Fault && c.stopConfirmed());
+  }
+  {
+    // Normal confirmed stop: no fallback traffic afterwards, reason unchanged.
+    FakeTransport tx; Controller c(1, tx); advanceToArmed(c, tx, Mode::Mit);
+    c.trip("travel limit", 10);
+    c.receive(feedback(true, Mode::Mit, 3), 11); c.tick(11);
+    assert(c.stage() == Stage::Fault && c.stopConfirmed() && std::string(c.reason()) == "travel limit");
+    const size_t total = tx.frames.size();
+    for (uint32_t t = 12; t <= 1000; ++t) c.tick(t);
+    assert(tx.frames.size() == total);
+  }
+  {
+    // Manual stop that is never confirmed: cause is the stop request itself.
+    FakeTransport tx; Controller c(1, tx); advanceToArmed(c, tx, Mode::Mit);
+    c.stop(10); for (uint32_t t = 11; t <= 700; ++t) c.tick(t);
+    assert(c.stage() == Stage::Fault &&
+           std::string(c.reason()) == "STOP UNCONFIRMED (stop request): remove motor power");
+  }
+  {
+    // Position mode: stop frames only, never a target built from a stale position.
+    FakeTransport tx; Controller c(1, tx); advanceToArmed(c, tx, Mode::Position);
+    tx.frames.clear(); c.trip("feedback timeout", 10);
+    for (uint32_t t = 11; t <= 1000; ++t) c.tick(t);
+    assert(c.stage() == Stage::Fault && !tx.frames.empty());
+    assert(std::all_of(tx.frames.begin(), tx.frames.end(), isStop));
+  }
+  {
+    // Speed mode: the neutral target is zero speed.
+    FakeTransport tx; Controller c(1, tx); advanceToArmed(c, tx, Mode::Speed);
+    tx.frames.clear(); c.trip("feedback timeout", 10);
+    assert(tx.frames.size() == 2 && isStop(tx.frames[0]) && isNeutral(tx.frames[1]));
+  }
+  std::puts("PASS stop fallback: neutral target, resend in FAULT until confirmed, first cause kept, no position-mode target");
+}
 void family1620Tests() {
   const Family F = Family::Vaxor1620;
   assert(commandId(1, F) == 0x505 && controlId(1, F) == 0x506 && replyId(1, F) == 0x705 && statusId(1, F) == 0x706);
@@ -513,5 +607,5 @@ void family1620Tests() {
   testFamily = Family::Vaxor2530; testCalibration = 0;
   std::puts("PASS 16-20mm family (X20): manual payloads, node IDs, bench status frame, type 6 only, cross-family rejection, calibration gate");
 }
-int main() { protocolTests(); splitFeedbackTests(); sessionTests(); safetyTests(); queuedFeedbackTests(); tripDetailTests(); liveTests(); family1620Tests(); }
+int main() { protocolTests(); splitFeedbackTests(); sessionTests(); safetyTests(); queuedFeedbackTests(); tripDetailTests(); liveTests(); family1620Tests(); stopFallbackTests(); }
 

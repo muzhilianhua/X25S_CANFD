@@ -16,6 +16,8 @@ CANFDMessage sample(bool status, uint8_t state, uint32_t at) {
 void reset() {
   motor.~Controller(); new (&motor) vaxor::Controller(config::NODE,transport,makeLimits());
   can.received.clear(); can.sent.clear(); can.accept=true;
+  can.mode=0; can.beginError=0; canReady=canEverReady=true; canCheckDue=false;
+  canResets=0; lastCanCheck=0; canInitError=0;
   logOutput=NonBlockingLog<>(); streaming=false; reportedStage=vaxor::Stage::Idle;
   Serial.input.clear(); Serial.output.clear(); Serial.freeBytes=0; Serial.writeCalls=0;
   testMillis=1000; testStopLevel=LOW;
@@ -29,6 +31,12 @@ void armThroughLoop() {
   can.received.push_back(sample(true,3,millis())); loop(); assert(motor.stage()==vaxor::Stage::WaitSeed);
   can.received.push_back(sample(false,3,millis())); loop(); assert(motor.stage()==vaxor::Stage::WaitRun);
   can.received.push_back(sample(true,4,millis())); loop(); assert(motor.stage()==vaxor::Stage::Armed);
+}
+bool isStop(const CANFDMessage &f) { return f.len==8 && f.data[0]==0; }
+// Zero speed, kp=kd=0, zero current: the fallback target sent after every stop.
+bool isNeutral(const CANFDMessage &f) {
+  return f.len==12 && vaxor::get16(f.data+4)==0x8000 && vaxor::get16(f.data+6)==0 &&
+         vaxor::get16(f.data+8)==0 && vaxor::get16(f.data+10)==0x8000;
 }
 size_t count(const std::string &s, const char *needle) {
   size_t n = 0;
@@ -157,6 +165,61 @@ void hostLinkTests() {
   assert(count(out, "ACK,s5,ERR,ERR need ARMED in MIT mode") == 1);
   std::puts("PASS host link: ACK ids, info, param list/get/set/cross-rule/lock/save/NVS reload/corruption, tlm + no hb echo, app start/set/heartbeat trip");
 }
+// Bench 2026-12-05: MCP2518FD fell back to Configuration mode mid-run (TEC=REC=0,
+// TXBO set); queued stops never left the chip and the drive kept the last torque.
+void canWatchdogTests() {
+  // Live torque-style run; the controller resets, the next target is rejected.
+  reset(); armThroughLoop(); drain();
+  Serial.send("mit 1 0 0.008 1 0 1000\n"); loop(); assert(motor.testing());
+  can.mode=4; can.accept=false; testMillis+=10; loop();
+  assert(motor.stage()==vaxor::Stage::Stopping && !strcmp(motor.cause(),"target TX rejected"));
+  assert(can.begins==1); // Detected on the next pass, not in the same tick.
+  loop();
+  assert(can.ends==1 && can.begins==2 && can.mode==0 && canReady && canResets==1);
+  std::string out=drain();
+  assert(count(out,"CAN_RESET,")==1 && out.find("mode=4,count=1")!=std::string::npos);
+  assert(count(out,"CAN_REINIT,")==1 && out.find("init=0x00000000,ready=1")!=std::string::npos);
+  // Re-initialised chip sends again: stops + neutral targets reach the drive ...
+  can.accept=true; can.sent.clear();
+  for(unsigned i=0;i<100;++i) loop();
+  size_t stops=0, neutral=0;
+  for(const auto &sent:can.sent) { stops+=isStop(sent.frame); neutral+=isNeutral(sent.frame); }
+  assert(stops>=4 && neutral>=4 && stops+neutral==can.sent.size());
+  // ... and a newer stopped status confirms the stop.
+  can.received.push_back(sample(true,3,millis())); loop();
+  assert(motor.stage()==vaxor::Stage::Fault && motor.stopConfirmed());
+  Serial.send("status\n"); loop(); out=drain();
+  assert(out.find("cause=target TX rejected,stop_ok=1,can_reset=1")!=std::string::npos);
+  assert(out.find("reason=target TX rejected,")!=std::string::npos);
+
+  // Still unconfirmed past the window: FAULT keeps sending instead of going silent.
+  reset(); armThroughLoop(); drain();
+  Serial.send("stop\n"); loop();
+  for(unsigned i=0;i<700;++i) loop();
+  assert(motor.stage()==vaxor::Stage::Fault && !motor.stopConfirmed());
+  can.sent.clear(); for(unsigned i=0;i<200;++i) loop();
+  stops=0; for(const auto &sent:can.sent) stops+=isStop(sent.frame);
+  assert(stops>=9);
+  Serial.send("status\n"); loop(); out=drain();
+  assert(out.find("reason=STOP UNCONFIRMED (stop request): remove motor power")!=std::string::npos);
+  assert(out.find("stop_ok=0")!=std::string::npos);
+
+  // Idle: the periodic check re-initialises without commanding the motor.
+  reset(); can.received.push_back(sample(true,3,millis())); loop(); drain();
+  can.mode=4; can.sent.clear();
+  for(unsigned i=0;i<60;++i) loop();
+  assert(canResets==1 && can.mode==0 && motor.stage()==vaxor::Stage::Idle && can.sent.empty());
+
+  // Re-init failure: CAN stays down (nothing sent), retried every 200 ms until it works.
+  reset(); can.mode=4; can.beginError=0x1000; loop();
+  assert(!canReady && can.begins>=1);
+  const unsigned failedBegins=can.begins;
+  for(unsigned i=0;i<150;++i) loop();
+  assert(can.begins==failedBegins); // No retry storm inside 200 ms.
+  can.beginError=0; for(unsigned i=0;i<60;++i) loop();
+  assert(canReady && can.mode==0 && canResets==1);
+  std::puts("PASS CAN watchdog: config-mode reset detected on TX reject and periodically, re-init, stop fallback confirmed, cause/stop_ok/can_reset reported, bounded retries");
+}
 int main() {
   setup(); assert(Serial.timeout==0 && canReady);
   reset(); armThroughLoop();
@@ -178,7 +241,7 @@ int main() {
   reset(); armThroughLoop(); Serial.send("stop\n");
   const uint32_t stopAt=millis(); loop();
   assert(motor.stage()==vaxor::Stage::Stopping && can.sent.back().at==stopAt);
-  assert(can.sent.back().frame.len==8 && can.sent.back().frame.data[0]==0);
+  assert(isStop(can.sent[can.sent.size()-2].frame) && isNeutral(can.sent.back().frame));
   can.received.push_back(sample(true,3,stopAt-1)); loop();
   assert(motor.stage()==vaxor::Stage::Stopping); // Pre-request queue entry cannot confirm stop.
   can.received.push_back(sample(true,3,millis())); loop();
@@ -188,7 +251,7 @@ int main() {
   testMillis+=180; can.received.push_back(sample(true,4,oldRx));
   const size_t before=can.sent.size(); loop();
   assert(motor.stage()==vaxor::Stage::Stopping && !motor.fresh(millis()));
-  for(size_t i=before;i<can.sent.size();++i) assert(can.sent[i].frame.len==8 && can.sent[i].frame.data[0]==0);
+  for(size_t i=before;i<can.sent.size();++i) assert(isStop(can.sent[i].frame) || isNeutral(can.sent[i].frame));
 
   reset(); armThroughLoop();
   testMillis+=5; // A target would be due, but queued stop must win.
@@ -196,10 +259,11 @@ int main() {
   Serial.send("!"); loop();
   assert(motor.stage()==vaxor::Stage::Stopping);
   for(size_t i=beforeBang;i<can.sent.size();++i)
-    assert(can.sent[i].frame.len==8 && can.sent[i].frame.data[0]==0);
+    assert(isStop(can.sent[i].frame) || isNeutral(can.sent[i].frame));
   Serial.freeBytes=64; const size_t pending=logOutput.pending(); loop();
   assert(Serial.writeCalls==1 && pending-logOutput.pending()<=64);
   std::puts("PASS main loop: actual command/RX/safety/log wiring, congested host, 100ms deadline, stop/!, old stop rejection and stale RX timeout");
   traceTests();
   hostLinkTests();
+  canWatchdogTests();
 }

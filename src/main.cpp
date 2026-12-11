@@ -18,9 +18,9 @@ static_assert(config::OSCILLATOR_MHZ == 20 || config::OSCILLATOR_MHZ == 40,
               "Select the actual 20/40 MHz crystal fitted on the CAN FD module");
 
 ACAN2517FD can(config::CS, SPI, config::INT);
-bool canReady = false;
+bool canReady = false, canEverReady = false, canCheckDue = false;
 uint32_t txCount = 0, rxCount = 0, rejectedRx = 0, txRejected = 0;
-uint32_t busRxCount = 0, canInitError = 0;
+uint32_t busRxCount = 0, canInitError = 0, canResets = 0, lastCanCheck = 0;
 CANFDMessage lastBusFrame;
 NonBlockingLog<> logOutput;
 
@@ -38,7 +38,7 @@ class CanTransport final : public vaxor::Transport {
     // Stop/control frames use a separate hardware TXQ with higher priority.
     m.idx = f.id == vaxor::controlId(config::NODE) ? 255 : 0;
     const bool ok = can.tryToSend(m);
-    if (ok) ++txCount; else ++txRejected;
+    if (ok) ++txCount; else { ++txRejected; canCheckDue = true; }
     return ok;
   }
 } transport;
@@ -114,14 +114,16 @@ void printStatus() {
   const char *source = latest.seen ? (m.isStatus ? "status" : "reply") : "none";
   logOutput.printf("STAT,%lu,%s,%s,fresh=%u,status_seen=%u,age_ms=%lu,p_deg=%.6f,rpm=%.2f,A=%.4f,"
                 "fault=0x%08lX,state=%u,mode=%s,type=%u,Vraw=0x%04X,"
-                "tx=%lu,rx=%lu,rx_reject=%lu,tx_reject=%lu,reason=%s,meas_src=%s,log_drop=%lu\n",
+                "tx=%lu,rx=%lu,rx_reject=%lu,tx_reject=%lu,reason=%s,meas_src=%s,log_drop=%lu,"
+                "cause=%s,stop_ok=%u,can_reset=%lu\n",
                 static_cast<unsigned long>(now), vaxor::stageName(motor.stage()),
                 modeName(motor.selected()), motor.fresh(now), motor.hasStatus(),
                 static_cast<unsigned long>(motor.statusAge(now)), vaxor::protocolDegrees(m.position),
                 m.rpm, m.current, static_cast<unsigned long>(s.fault), s.state,
                 modeName(s.mode), s.motorType, s.voltageRaw,
                 static_cast<unsigned long>(txCount), static_cast<unsigned long>(rxCount),
-                static_cast<unsigned long>(rejectedRx), static_cast<unsigned long>(txRejected), motor.reason(), source, static_cast<unsigned long>(logOutput.dropped()));
+                static_cast<unsigned long>(rejectedRx), static_cast<unsigned long>(txRejected), motor.reason(), source, static_cast<unsigned long>(logOutput.dropped()),
+                motor.cause(), motor.stopConfirmed(), static_cast<unsigned long>(canResets));
   if (!motor.hasStatus()) logOutput.println("STATUS_UNKNOWN: state/mode/type/fault/Vraw are defaults; no valid status received");
   printFeedback(now);
 }
@@ -167,11 +169,11 @@ void printTestSummary() {
 }
 void printDiagnostics() {
   logOutput.printf("CAN init=0x%08lX ready=%u node=%u OSC=%luMHz RX_scope=%s "
-                "SCK=%d MOSI=%d MISO=%d CS=%d INT=%d INT_level=%d bus_rx=%lu\n",
+                "SCK=%d MOSI=%d MISO=%d CS=%d INT=%d INT_level=%d bus_rx=%lu can_reset=%lu\n",
     static_cast<unsigned long>(canInitError), canReady, config::NODE,
     static_cast<unsigned long>(config::OSCILLATOR_MHZ), config::DIAGNOSTIC_RX ? "all" : "node-only",
     config::SCK, config::MOSI, config::MISO, config::CS, config::INT, digitalRead(config::INT),
-    static_cast<unsigned long>(busRxCount));
+    static_cast<unsigned long>(busRxCount), static_cast<unsigned long>(canResets));
   if (!canReady) { logOutput.println("ERR CAN init failed; check SPI/module wiring and supply"); return; }
   const uint32_t trec = can.errorCounters(), d0 = can.diagInfos(0), d1 = can.diagInfos(1);
   const auto d = decodeCanDiagnostics(trec, d1);
@@ -489,6 +491,46 @@ void readSerial() {
   }
 }
 
+// One configuration for boot and for re-initialisation after a controller reset.
+void startCan() {
+  const auto settings = makeCanSettings(config::OSCILLATOR_MHZ, config::DIAGNOSTIC_RX);
+  ACAN2517FDFilters filters;
+  if (config::DIAGNOSTIC_RX) filters.appendPassAllFilter(nullptr);
+  else {
+    filters.appendFrameFilter(kStandard, vaxor::replyId(config::NODE), nullptr);
+    filters.appendFrameFilter(kStandard, vaxor::statusId(config::NODE), nullptr);
+  }
+  canInitError = can.begin(settings, [] { can.isr(); }, filters);
+  canReady = canInitError == 0;
+  canEverReady = canEverReady || canReady;
+}
+// Bench 2026-12-05: mid-run the MCP2518FD dropped to Configuration mode (its reset
+// state: TEC=REC=0, TXBO set, no bus errors). It then accepts queued frames without
+// ever sending them, so stops "succeed" while the drive keeps the last target. Check
+// the operating mode periodically and on every TX rejection; re-initialise if lost.
+constexpr uint32_t CAN_CHECK_MS = 50, CAN_RETRY_MS = 200;
+void checkCanController(uint32_t now) {
+  if (!canEverReady) return; // Boot init failed: wiring problem, see diag.
+  if (!canReady) {
+    if (now - lastCanCheck < CAN_RETRY_MS) return;
+  } else {
+    if (!canCheckDue && now - lastCanCheck < CAN_CHECK_MS) return;
+    canCheckDue = false;
+    lastCanCheck = now;
+    const unsigned mode = static_cast<unsigned>(can.currentOperationMode());
+    if (mode == static_cast<unsigned>(ACAN2517FDSettings::NormalFD)) return;
+    ++canResets;
+    logOutput.printf("CAN_RESET,%lu,mode=%u,count=%lu\n", static_cast<unsigned long>(now), mode,
+                     static_cast<unsigned long>(canResets));
+    if (motor.stage() != vaxor::Stage::Idle) motor.trip("CAN controller reset", now);
+  }
+  lastCanCheck = now;
+  can.end();
+  startCan();
+  logOutput.printf("CAN_REINIT,%lu,init=0x%08lX,ready=%u\n", static_cast<unsigned long>(millis()),
+                   static_cast<unsigned long>(canInitError), canReady);
+}
+
 void setup() {
   Serial.begin(115200);
 #if ARDUINO_USB_CDC_ON_BOOT
@@ -500,17 +542,9 @@ void setup() {
   applyParams();
   SPI.begin(config::SCK, config::MISO, config::MOSI, config::CS);
   const auto settings = makeCanSettings(config::OSCILLATOR_MHZ, config::DIAGNOSTIC_RX);
-  ACAN2517FDFilters filters;
-  if (config::DIAGNOSTIC_RX) filters.appendPassAllFilter(nullptr);
-  else {
-    filters.appendFrameFilter(kStandard, vaxor::replyId(config::NODE), nullptr);
-    filters.appendFrameFilter(kStandard, vaxor::statusId(config::NODE), nullptr);
-  }
-  const uint32_t error = can.begin(settings, [] { can.isr(); }, filters);
-  canInitError = error;
-  canReady = error == 0;
+  startCan();
   logOutput.printf("CAN init=0x%08lX family=%s node=%u OSC=%luMHz arbitration=%lu data=%lu sample=%lu%%/%lu%%\n",
-    static_cast<unsigned long>(error), vaxor::familyName(vaxor::FAMILY), config::NODE,
+    static_cast<unsigned long>(canInitError), vaxor::familyName(vaxor::FAMILY), config::NODE,
     static_cast<unsigned long>(config::OSCILLATOR_MHZ),
     static_cast<unsigned long>(settings.actualArbitrationBitRate()),
     static_cast<unsigned long>(settings.actualDataBitRate()),
@@ -530,6 +564,7 @@ void loop() {
   // Enforce deadlines before queued traffic can refresh the last measurements.
   checkStopSwitch();
   motor.checkSafety(millis());
+  checkCanController(millis());
   if (canReady) {
     CANFDMessage m;
     for (unsigned i = 0; i < 32 && can.receive(m); ++i) {
