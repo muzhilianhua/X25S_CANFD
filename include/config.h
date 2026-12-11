@@ -23,27 +23,31 @@ constexpr int STOP_NC_PIN = -1;
 constexpr uint8_t NODE = 1;
 constexpr uint32_t OSCILLATOR_MHZ = 20; // User-confirmed MCP2518FD module, 20 MHz crystal.
 #ifdef VAXOR_FAMILY_1620
-// ---- VAXOR 16-20mm, drive-integrated (env esp32s3-x20) ----
-// PLACEHOLDERS: the 16-20mm driver manual gives only the protocol and 10-18 V
-// supply, not the motor. Every value below is a deliberately conservative guess,
-// to be replaced from the 20mm motor datasheet (pole pairs, ratio, rated/stall
-// current, Kt, rated speed). Rotor-side protocol units, as for the X25S.
+// ---- VAXOR X20S/X20L-UZ50-MH-2 (16-20mm family, env esp32s3-x20) ----
+// Basis: VAXOR X20 catalog (motor): rated speed <=2000 rpm, no-load <=3500 rpm,
+// continuous stall phase current 0.7 A, max stall current 1.5 A (16 V),
+// Kt 29.5 mN*m/A, supply 12-16 V; 50:1 gear efficiency 64% max / 58% at stall.
+// Same proportions as the X25S limits. Rotor-side protocol units.
+// FREE-OUTPUT BENCH VALUES: reduce travel/target to the joint's range in the hand.
 constexpr const char *MOTOR_NAME = "x20";
 constexpr const char *NVS_NAMESPACE = "x20"; // never load X25S-tuned params
-constexpr double MAX_COMMAND_RPM = 1000.0;
-constexpr double MAX_FEEDBACK_RPM = 1500.0;
+constexpr double MAX_COMMAND_RPM = 2000.0;      // rated speed; 40 rpm at output
+constexpr double MAX_FEEDBACK_RPM = 2500.0;     // 125% of rated
 constexpr uint32_t MAX_TEST_MS = 3000;
-constexpr double MAX_TARGET_DELTA_DEG = 3600.0; // 10 rotor turns
-constexpr double MAX_TRAVEL_DEG = 20000.0;      // covers 1000 rpm x 3 s = 18000 deg
-constexpr double MAX_FEEDFORWARD_A = 0.30;
-constexpr double MAX_FEEDBACK_A = 0.50;
+constexpr double MAX_TARGET_DELTA_DEG = 3600.0; // 72 deg at output
+constexpr double MAX_TRAVEL_DEG = 42000.0;      // covers 2000 rpm x 3 s = 36000 deg
+// Leaves lim.fb_a >= lim.ff_a + 0.1; the friction/cogging share is not yet measured.
+constexpr double MAX_FEEDFORWARD_A = 0.40;
+// ~83% of continuous stall current, as for the X25S; ~0.51 N*m at output.
+constexpr double MAX_FEEDBACK_A = 0.58;
 constexpr double MAX_KP = 0.008; // Manual's recommended starting value (same drive law).
 constexpr double MAX_KD = 1.0;
-constexpr double RATED_RPM = 3000.0;        // protocol speed field limit; datasheet TBD
-constexpr double CONTINUOUS_STALL_A = 0.60; // PLACEHOLDER until the datasheet
-// Runtime parameter defaults. Ratio/Kt are placeholders; the friction and cogging
-// models are zero until this motor is characterized on the bench.
-constexpr double MOTOR_RATIO = 50, MOTOR_KT = 0.042, MOTOR_EFF = 0.6;
+// Protocol speed field limit (+/-3000 rpm); the 3500 rpm no-load speed is not encodable.
+constexpr double RATED_RPM = 3000.0, CONTINUOUS_STALL_A = 0.7;
+// Runtime parameter defaults. 0.0295 * 50 * 0.6 = 0.885 N*m output per amp.
+// Friction and cogging models are zero until this motor is characterized on the bench;
+// its pole/slot count is not in the catalog, so the cogging orders may differ too.
+constexpr double MOTOR_RATIO = 50, MOTOR_KT = 0.0295, MOTOR_EFF = 0.6;
 constexpr double COMP_FRIC_C = 0, COMP_FRIC_B = 0;
 constexpr double COMP_COG_A[3] = {0, 0, 0};
 #else

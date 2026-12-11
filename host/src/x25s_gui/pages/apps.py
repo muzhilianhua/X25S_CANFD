@@ -267,7 +267,7 @@ class TorqueTab(AppTab):
 
     def _update_cap(self) -> None:
         cap = self.state.value("lim.ff_a", 0.5) * self.state.nm_per_amp
-        self.cap.setText(f"上限约 ±{cap:.2f} N·m（= 前馈上限 × Kt × 减速比 × 效率，含补偿量）；实机约 0.2 N·m 起转")
+        self.cap.setText(f"上限约 ±{cap:.2f} N·m（= 前馈上限 × Kt × 减速比 × 效率，含补偿量）；X25S 实测约 0.2 N·m 起转")
 
     def on_started(self) -> None:
         self.tau.setValue(0)
@@ -280,11 +280,19 @@ class AdmitTab(AppTab):
         self.x0, slider = slider_pair(-30, 30, 2, "° 输出")
         self.setpoint_box.addRow("平衡位置", self.x0)
         self.setpoint_box.addRow("", slider)
-        hint = QLabel("提示：先用小 K、大 B 试推；推力超过电流预算（约 0.7 A，输出端约 0.85 N·m）时电机会让位而不是停机。")
-        hint.setWordWrap(True)
-        hint.setObjectName("muted")
-        self.setpoint_box.addRow("", hint)
+        self.hint = QLabel("")
+        self.hint.setWordWrap(True)
+        self.hint.setObjectName("muted")
+        self.setpoint_box.addRow("", self.hint)
         self.x0.valueChanged.connect(lambda v: self.queue_set("x0", v))
+        state.params_changed.connect(self._update_hint)
+        self._update_hint()
+
+    def _update_hint(self) -> None:
+        # Firmware app budget: 0.8 x predicted-current ceiling (0.85 x lim.fb_a).
+        budget = 0.8 * 0.85 * self.state.value("lim.fb_a", 1.0)
+        self.hint.setText(f"提示：先用小 K、大 B 试推；推力超过电流预算（约 {budget:.2f} A，输出端约 "
+                          f"{budget * self.state.nm_per_amp:.2f} N·m）时电机会让位而不是停机。")
 
     def on_started(self) -> None:
         self.queue_set("x0", self.x0.value())
