@@ -1,4 +1,4 @@
-"""Line protocol of the X25S bench firmware (see README "host link").
+"""Line protocol of the X25S bench firmware (see docs/REFERENCE.md).
 
 Pure functions only: everything here is unit-tested without Qt or a serial port.
 Protocol units are rotor side; output-side values divide by the gear ratio.

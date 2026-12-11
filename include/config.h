@@ -79,7 +79,7 @@ constexpr double MAX_KP = 0.008; // Manufacturer's recommended starting value.
 constexpr double MAX_KD = 1.0;   // Manufacturer's recommended starting value.
 
 constexpr double RATED_RPM = 3000.0, CONTINUOUS_STALL_A = 1.2;
-// Bench-fitted on 2026-11-20 (rotor side, see README cogging report).
+// Bench-fitted on 2026-11-20 (rotor side, see docs/TROUBLESHOOTING.md 2026-11-18).
 constexpr double MOTOR_RATIO = 50, MOTOR_KT = 0.042, MOTOR_EFF = 0.6;
 constexpr double COMP_FRIC_C = 0.11, COMP_FRIC_B = 0.126;
 constexpr double COMP_COG_A[3] = {0.1778, 0.0545, 0.0149};
